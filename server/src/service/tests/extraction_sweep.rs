@@ -1,0 +1,468 @@
+use super::*;
+use crate::service::prompt_memory_extraction::{extract_test_selection, PromptMemorySkipCandidate};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+pub(super) struct MockExtractor<F>(pub(super) F);
+
+#[async_trait::async_trait]
+impl<F> PromptMemoryPoolExtractor for MockExtractor<F>
+where
+    F: Fn(&[PromptRun], &[PromptRunTag]) -> Result<Option<PromptMemoryPoolExtraction>> + Sync,
+{
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    async fn extract(
+        &self,
+        _: &PromptMemoryExtractJobConfig,
+        runs: &[PromptRun],
+        tags: &[PromptRunTag],
+        _: &[MemoryTopic],
+        _: &[PromptMemory],
+    ) -> Result<Option<PromptMemoryPoolExtraction>> {
+        assert!(runs
+            .iter()
+            .all(|r| tags.iter().any(|t| t.prompt_run_id == r.id)));
+        (self.0)(runs, tags)
+    }
+}
+
+fn skip() -> PromptMemoryPoolExtraction {
+    PromptMemoryPoolExtraction::Skip(PromptMemorySkipCandidate {
+        reason: Some("routine conversation".into()),
+    })
+}
+
+fn seed_runs(store: &RecordingTimelineStore, project: &str, n: usize) -> Vec<Uuid> {
+    seed_messages(store, project, std::iter::repeat_n("request", n))
+}
+
+fn seed_messages<'a>(
+    store: &RecordingTimelineStore,
+    project: &str,
+    messages: impl IntoIterator<Item = &'a str>,
+) -> Vec<Uuid> {
+    let mut state = store.state.lock().unwrap();
+    let mut ids = Vec::new();
+    // Give all runs the same timestamp so paging also exercises the ID tie-breaker.
+    let created_at = Utc::now();
+    for message in messages {
+        let id = Uuid::from_u128(state.saved_prompt_runs.len() as u128 + 1);
+        let run = serde_json::from_value::<crate::api::CreatePromptRunRequest>(
+            json!({"id":id, "project":project, "source":"test", "request_text":message, "created_at":created_at})
+        ).unwrap().into_domain();
+        state.saved_tags.push(
+            prompt_run_tagging::build_prompt_run_tag(
+                None,
+                &run,
+                "topic",
+                "test",
+                None,
+                "llm".into(),
+                None,
+                None,
+                "active".into(),
+                json!({}),
+                created_at,
+            )
+            .unwrap(),
+        );
+        state.saved_prompt_runs.push(run);
+        ids.push(id);
+    }
+    ids
+}
+
+pub(super) fn select_theme(
+    runs: &[PromptRun],
+    tags: &[PromptRunTag],
+    theme: &str,
+) -> Result<Option<PromptMemoryPoolExtraction>> {
+    let cards: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, run)| run.request_text == theme)
+        .map(|(index, _)| index + 1)
+        .collect();
+    let response = if cards.is_empty() {
+        json!({"skip_reason": "等待更多同主题记录"})
+    } else {
+        json!({"selected_card_ids": cards, "topic_key": theme, "title": theme, "prompt": "记录支持的结论"})
+    };
+    extract_test_selection(runs, tags, response).map(Some)
+}
+
+#[tokio::test]
+async fn explicit_and_sub_threshold_skips_preserve_every_run_without_freezing() {
+    for response in [
+        json!({"skip_reason": "等待更多记录", "freeze_clusters": [{"card_ids": [14,15]}]}),
+        json!({"selected_card_ids": [14]}),
+        json!({"selected_card_ids": [14,15]}),
+    ] {
+        let store = Arc::new(RecordingTimelineStore::default());
+        let ids = seed_runs(&store, "project", 16);
+        let calls = AtomicUsize::new(0);
+        let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+            assert_eq!(calls.fetch_add(1, Ordering::Relaxed), 0);
+            extract_test_selection(runs, tags, response.clone()).map(Some)
+        });
+        let config = PromptMemoryExtractJobConfig {
+            full_sweep: true,
+            ..Default::default()
+        };
+        MemoryService::new(store.clone())
+            .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+            .await
+            .unwrap();
+        let state = store.state.lock().unwrap();
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert_eq!(state.extract_jobs.len(), 1);
+        let job = &state.extract_jobs[0];
+        assert_eq!(job.status, "skipped");
+        assert_eq!(job.result_type.as_deref(), Some("skip"));
+        assert_eq!(job.pool_run_ids, ids);
+        assert_eq!(job.attempt_count, 1);
+        assert!(state
+            .saved_prompt_runs
+            .iter()
+            .all(|r| r.memory_extracted_at.is_none() && r.prompt_memory_id.is_none()));
+        assert!(state.extracted_prompt_runs.is_empty());
+        assert!(state.prompt_memory_sources.is_empty());
+        assert_eq!(state.bound_prompt_run_tags, 0);
+    }
+}
+
+#[tokio::test]
+async fn identical_model_skip_is_terminal_even_after_ttl() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    seed_runs(&store, "project", 16);
+    let service = MemoryService::new(store.clone());
+    let calls = AtomicUsize::new(0);
+    let extractor = MockExtractor(|_: &[PromptRun], _: &[PromptRunTag]| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        Ok(None) // An enabled backend with no candidate is also a model skip.
+    });
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    store.state.lock().unwrap().extract_jobs[0].next_retry_at -= ChronoDuration::hours(48);
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.extract_jobs.len(), 1);
+    assert_eq!(state.extract_jobs[0].attempt_count, 1);
+    assert_eq!(state.extract_jobs[0].result_type.as_deref(), Some("skip"));
+}
+
+#[tokio::test]
+async fn disabled_backend_resumes_the_same_pool_after_ttl() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    seed_runs(&store, "project", 3);
+    let service = MemoryService::new(store.clone());
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        max_attempts: 1,
+        ..Default::default()
+    };
+    let calls = AtomicUsize::new(0);
+    let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        select_theme(runs, tags, "request")
+    });
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &PromptRunDigestConfig::Disabled, "test")
+        .await
+        .unwrap();
+    {
+        let state = store.state.lock().unwrap();
+        let job = &state.extract_jobs[0];
+        assert_eq!(job.status, "skipped");
+        assert_eq!(job.result_type.as_deref(), Some("backend_disabled"));
+        assert_eq!(job.attempt_count, 0);
+        assert!(job.next_retry_at > Utc::now());
+        assert!(state.extracted_prompt_runs.is_empty());
+    }
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    store.state.lock().unwrap().extract_jobs[0].next_retry_at -= ChronoDuration::hours(48);
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.extract_jobs.len(), 1);
+    assert_eq!(state.extract_jobs[0].status, "succeeded");
+    assert_eq!(state.extract_jobs[0].attempt_count, 1);
+    assert_eq!(state.prompt_memory_sources.len(), 3);
+}
+
+#[tokio::test]
+async fn a_new_run_completes_a_previously_skipped_theme_immediately() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let ids = seed_messages(&store, "project", ["A", "B", "A", "B"]);
+    let service = MemoryService::new(store.clone());
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    let calls = AtomicUsize::new(0);
+    let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+        calls.fetch_add(1, Ordering::Relaxed);
+        select_theme(runs, tags, "A")
+    });
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(calls.swap(0, Ordering::Relaxed), 1);
+    {
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.extract_jobs[0].result_type.as_deref(), Some("skip"));
+        assert_eq!(state.pending_tagged_runs().count(), 4);
+    }
+    let new = seed_messages(&store, "project", ["A"])[0];
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    let state = store.state.lock().unwrap();
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    assert_eq!(state.saved_prompt_memories.len(), 1);
+    assert_eq!(state.extracted_prompt_runs, [ids[0], ids[2], new]);
+    assert_eq!(
+        state
+            .pending_tagged_runs()
+            .map(|r| r.id)
+            .collect::<Vec<_>>(),
+        [ids[1], ids[3]]
+    );
+    assert_ne!(
+        state.extract_jobs[0].pool_fingerprint,
+        state.extract_jobs[1].pool_fingerprint
+    );
+    assert_eq!(state.prompt_memory_sources.len(), 3);
+    assert_eq!(state.bound_prompt_run_tags, 3);
+}
+
+#[tokio::test]
+async fn half_window_joins_boundary_evidence_and_stops_at_the_tail() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let themes: Vec<_> = (1..=14).map(|i| format!("topic-{i}")).collect();
+    let mut ids = seed_messages(&store, "project", themes.iter().map(String::as_str));
+    ids.extend(seed_messages(&store, "project", ["X"; 4]));
+    let windows = Mutex::new(Vec::new());
+    let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+        windows
+            .lock()
+            .unwrap()
+            .push(runs.iter().map(|run| run.id).collect::<Vec<_>>());
+        select_theme(runs, tags, "X")
+    });
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    let service = MemoryService::new(store.clone());
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(
+        *windows.lock().unwrap(),
+        [&ids[..16], &ids[8..18], &ids[..14]]
+    );
+    windows.lock().unwrap().clear();
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert!(windows.lock().unwrap().is_empty());
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.extracted_prompt_runs, ids[14..18]);
+    assert_eq!(state.pending_tagged_runs().count(), 14);
+    assert_eq!(state.saved_prompt_memories.len(), 1);
+    assert_eq!(state.prompt_memory_sources.len(), 4);
+    assert_eq!(state.bound_prompt_run_tags, 4);
+}
+
+#[tokio::test]
+async fn full_sweep_drains_multiple_projects_and_regroups_unselected_evidence_in_one_tick() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let a = seed_runs(&store, "a", 83);
+    let b = seed_runs(&store, "b", 19);
+    seed_runs(&store, "below-minimum", 2);
+    let orphans = seed_runs(&store, "without-active-tags", 5);
+    let memory = sample_prompt_memory(Uuid::new_v4(), "scope", "Fact", "Instruction");
+    let memory_id = memory.id;
+    {
+        let mut state = store.state.lock().unwrap();
+        state.saved_prompt_memories.push(PromptMemory {
+            project: Some("a".into()),
+            ..memory
+        });
+        for tag in &mut state.saved_tags {
+            if orphans.contains(&tag.prompt_run_id) {
+                tag.status = "rejected".into();
+            }
+        }
+    }
+    let extractor = MockExtractor(|runs: &[PromptRun], _: &[PromptRunTag]| {
+        if runs[0].id == a[0] {
+            return Ok(Some(PromptMemoryPoolExtraction::MergeIntoExisting(
+                PromptMemoryMergeCandidate {
+                    prompt_memory_id: memory_id,
+                    source_prompt_run_ids: a[..3].to_vec(),
+                    source_prompt_run_tag_ids: vec![],
+                    reason: None,
+                    confidence: None,
+                },
+            )));
+        }
+        Ok(Some(skip()))
+    });
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    MemoryService::new(store.clone())
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+
+    let state = store.state.lock().unwrap();
+    let windows = |project: &str| {
+        state
+            .extract_jobs
+            .iter()
+            .filter(|job| job.project == project)
+            .map(|job| job.pool_run_ids.as_slice())
+            .collect::<Vec<_>>()
+    };
+    let mut expected = vec![&a[..16]];
+    expected.extend(a[3..].windows(16).step_by(8));
+    assert_eq!(windows("a"), expected);
+    assert_eq!(windows("b"), [&b[..16], &b[8..]]);
+    assert_eq!(
+        state
+            .extract_jobs
+            .iter()
+            .filter(|j| j.status == "succeeded")
+            .count(),
+        1
+    );
+    assert_eq!(
+        state
+            .extract_jobs
+            .iter()
+            .filter(|j| j.status == "skipped")
+            .count(),
+        11
+    );
+    assert_eq!(state.prompt_memory_sources.len(), 3);
+    assert_eq!(state.extracted_prompt_runs, a[..3]);
+    assert!(windows("below-minimum").is_empty());
+    assert!(windows("without-active-tags").is_empty());
+    for run in &state.saved_prompt_runs {
+        assert_eq!(run.memory_extracted_at.is_some(), a[..3].contains(&run.id));
+        assert_eq!(run.prompt_memory_id.is_some(), a[..3].contains(&run.id));
+    }
+}
+
+#[tokio::test]
+async fn incremental_tick_claims_one_pool_and_respects_project_filter() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    seed_runs(&store, "a", 32);
+    let b = seed_runs(&store, "b", 32);
+    let config = PromptMemoryExtractJobConfig {
+        project_filter: Some("b".into()),
+        ..Default::default()
+    };
+    let extractor = MockExtractor(|_: &[PromptRun], _: &[PromptRunTag]| Ok(Some(skip())));
+    MemoryService::new(store.clone())
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.extract_jobs.len(), 1);
+    assert_eq!(state.extract_jobs[0].pool_run_ids, b[..16]);
+    assert!(state.extracted_prompt_runs.is_empty());
+}
+
+#[tokio::test]
+async fn incremental_tick_reaches_new_work_after_a_page_of_unchanged_projects() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let config = PromptMemoryExtractJobConfig::default();
+    for i in 0..64 {
+        let project = format!("cached-{i:02}");
+        seed_runs(&store, &project, 3);
+        let mut state = store.state.lock().unwrap();
+        let runs = &state.saved_prompt_runs[state.saved_prompt_runs.len() - 3..];
+        let mut job = build_prompt_memory_extract_job(&project, runs, &config, Utc::now());
+        job.status = "skipped".into();
+        job.result_type = Some("skip".into());
+        state.extract_jobs.push(job);
+    }
+    let fresh = seed_runs(&store, "new-project", 3);
+    let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+        assert_eq!(runs[0].project.as_deref(), Some("new-project"));
+        select_theme(runs, tags, "request")
+    });
+    MemoryService::new(store.clone())
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+        .await
+        .unwrap();
+    assert_eq!(store.state.lock().unwrap().extracted_prompt_runs, fresh);
+}
+
+#[tokio::test(start_paused = true)]
+async fn five_failures_pause_the_round_and_the_next_tick_reaches_past_blocked_windows() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let ids = seed_runs(&store, "project", 96);
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    let service = MemoryService::new(store.clone());
+    let failing =
+        MockExtractor(|_: &[PromptRun], _: &[PromptRunTag]| anyhow::bail!("quota exhausted"));
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &failing, "test")
+        .await
+        .unwrap();
+    {
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.extract_jobs.len(), 5);
+        for (job, expected) in state.extract_jobs.iter().zip(ids.windows(16).step_by(8)) {
+            assert_eq!(job.status, "failed");
+            assert_eq!(job.pool_run_ids, expected);
+        }
+        assert!(state.extracted_prompt_runs.is_empty());
+    }
+    let recovered = MockExtractor(|_: &[PromptRun], _: &[PromptRunTag]| Ok(Some(skip())));
+    service
+        .run_prompt_memory_extract_job_sweep(&config, &recovered, "test")
+        .await
+        .unwrap();
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.extract_jobs.len(), 11);
+    assert_eq!(state.extract_jobs.last().unwrap().pool_run_ids, ids[80..]);
+    assert!(state.extracted_prompt_runs.is_empty());
+}

@@ -1,0 +1,156 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化 prompt_memory 自动归纳候选池任务表。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
+            id VARCHAR(36) PRIMARY KEY COMMENT 'job 主键，按 pool_fingerprint 确定性生成',
+            project VARCHAR(128) NOT NULL COMMENT '所属项目',
+            pool_fingerprint VARCHAR(64) NOT NULL COMMENT '候选池指纹',
+            pool_run_ids JSON NOT NULL COMMENT '本次候选池包含的 prompt_run_id 列表',
+            pool_start_created_at DATETIME(6) NOT NULL COMMENT '候选池最早 run 时间',
+            pool_end_created_at DATETIME(6) NOT NULL COMMENT '候选池最晚 run 时间',
+            status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '任务状态：pending/running/succeeded/skipped/failed/dead',
+            attempt_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'job 级尝试次数',
+            max_attempts INT UNSIGNED NOT NULL DEFAULT 6 COMMENT 'job 级最大尝试次数',
+            next_retry_at DATETIME(6) NOT NULL COMMENT '下次可认领时间，仅对 pending、failed 和 backend_disabled 有效',
+            locked_at DATETIME(6) NULL COMMENT '当前租约开始时间',
+            locked_by VARCHAR(128) NULL COMMENT '当前处理该任务的 worker 标识',
+            skip_reason TEXT NULL COMMENT 'LLM 判断跳过的原因',
+            last_error TEXT NULL COMMENT '最近一次失败原因',
+            result_prompt_memory_id VARCHAR(36) NULL COMMENT '成功 create/merge 后关联的 prompt_memory_id',
+            result_type VARCHAR(32) NULL COMMENT '处理结果类型：create/new_version/parallel/conflict/merge/skip/backend_disabled',
+            metadata JSON NOT NULL COMMENT '扩展元数据',
+            created_at DATETIME(6) NOT NULL COMMENT '业务创建时间',
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
+            KEY idx_prompt_memory_extract_jobs_fingerprint (pool_fingerprint),
+            KEY idx_prompt_memory_extract_jobs_status_retry (status, next_retry_at, created_at),
+            KEY idx_prompt_memory_extract_jobs_project_status (project, status, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='prompt_memory 自动归纳候选池任务表'
+    </update>
+
+    <!-- 幂等登记候选池 job；已有状态不被新扫描重置。 -->
+    <insert id="upsert">
+        INSERT INTO prompt_memory_extract_jobs (
+            id, project, pool_fingerprint, pool_run_ids, pool_start_created_at, pool_end_created_at,
+            status, attempt_count, max_attempts, next_retry_at, locked_at, locked_by,
+            skip_reason, last_error, result_prompt_memory_id, result_type, metadata, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.project},
+            #{args.pool_fingerprint},
+            #{args.pool_run_ids},
+            #{args.pool_start_created_at},
+            #{args.pool_end_created_at},
+            #{args.status},
+            #{args.attempt_count},
+            #{args.max_attempts},
+            #{args.next_retry_at},
+            #{args.locked_at},
+            #{args.locked_by},
+            #{args.skip_reason},
+            #{args.last_error},
+            #{args.result_prompt_memory_id},
+            #{args.result_type},
+            #{args.metadata},
+            #{args.created_at}
+        )
+        ON DUPLICATE KEY UPDATE
+            max_attempts = IF(status IN ('pending', 'failed'), VALUES(max_attempts), max_attempts),
+            metadata = IF(status IN ('pending', 'failed'), VALUES(metadata), metadata)
+    </insert>
+
+    <!-- 模型跳过的指纹已处理。仅后端停用的 skipped 任务可在 TTL 到期后重新认领。 -->
+    <update id="claim">
+        `UPDATE prompt_memory_extract_jobs
+        SET
+            status = 'running',
+            attempt_count = attempt_count + 1,
+            locked_at = #{args.now},
+            locked_by = #{args.locked_by},
+            last_error = NULL
+        WHERE pool_fingerprint = #{args.pool_fingerprint}
+          AND attempt_count < max_attempts
+          AND (
+            ((status IN ('pending', 'failed') OR (status = 'skipped' AND result_type = 'backend_disabled'))
+             AND next_retry_at <= #{args.now})
+            OR (status = 'running' AND (locked_at IS NULL OR locked_at <= #{args.stale_before}))
+          )`
+    </update>
+
+    <!-- 读取当前 worker 刚认领的候选池 job。 -->
+    <select id="query_claimed">
+        SELECT
+            id,
+            project,
+            pool_fingerprint,
+            CAST(pool_run_ids AS CHAR) AS pool_run_ids,
+            DATE_FORMAT(pool_start_created_at, '%Y-%m-%d %H:%i:%s.%f') AS pool_start_created_at,
+            DATE_FORMAT(pool_end_created_at, '%Y-%m-%d %H:%i:%s.%f') AS pool_end_created_at,
+            status,
+            attempt_count,
+            max_attempts,
+            DATE_FORMAT(next_retry_at, '%Y-%m-%d %H:%i:%s.%f') AS next_retry_at,
+            DATE_FORMAT(locked_at, '%Y-%m-%d %H:%i:%s.%f') AS locked_at,
+            locked_by,
+            skip_reason,
+            last_error,
+            result_prompt_memory_id,
+            result_type,
+            CAST(metadata AS CHAR) AS metadata,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_memory_extract_jobs
+        WHERE pool_fingerprint = #{args.pool_fingerprint}
+          AND locked_by = #{args.locked_by}
+          AND locked_at = #{args.now}
+          AND status = 'running'
+        LIMIT 1
+    </select>
+
+    <!-- 标记候选池 job 成功。 -->
+    <update id="mark_succeeded">
+        UPDATE prompt_memory_extract_jobs
+        SET
+            status = 'succeeded',
+            result_type = #{args.result_type},
+            result_prompt_memory_id = #{args.result_prompt_memory_id},
+            locked_at = NULL,
+            locked_by = NULL,
+            skip_reason = NULL,
+            last_error = NULL
+        WHERE id = #{args.id} AND status = 'running'
+    </update>
+
+    <!-- 记录跳过原因和重试时间，来源绑定由证据写入流程维护。 -->
+    <update id="mark_skipped">
+        UPDATE prompt_memory_extract_jobs
+        SET
+            status = 'skipped',
+            result_type = #{args.result_type},
+            attempt_count = CASE
+                WHEN #{args.result_type} = 'backend_disabled' AND attempt_count > 0 THEN attempt_count - 1
+                ELSE attempt_count
+            END,
+            skip_reason = #{args.skip_reason},
+            next_retry_at = #{args.next_retry_at},
+            locked_at = NULL,
+            locked_by = NULL,
+            last_error = NULL
+        WHERE id = #{args.id} AND status = 'running'
+    </update>
+
+    <!-- 标记候选池 job 失败；达到 max_attempts 后进入 dead。 -->
+    <update id="mark_failed">
+        `UPDATE prompt_memory_extract_jobs
+        SET
+            status = CASE
+                WHEN attempt_count >= max_attempts THEN 'dead'
+                ELSE 'failed'
+            END,
+            next_retry_at = #{args.next_retry_at},
+            locked_at = NULL,
+            locked_by = NULL,
+            last_error = #{args.last_error}
+        WHERE id = #{args.id} AND status = 'running'`
+    </update>
+</mapper>

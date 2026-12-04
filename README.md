@@ -1,0 +1,289 @@
+<div align="center">
+
+# 🦐 Shrimp Memory
+
+### **Own Your Memory. Distill Your Daily Work into a Compounding Engineering Asset.**
+
+> **数据归己，经验成林 —— 不用刻意整理，在每一次敲代码中无形炼化出最懂你的数字工程分身。**
+
+[![Rust](https://img.shields.io/badge/Rust-1.89+-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](https://modelcontextprotocol.io/)
+[![Storage](https://img.shields.io/badge/Storage-SQLite%20%7C%20MySQL%208.4-059669)](#快速开始)
+[![License: MIT](https://img.shields.io/badge/License-MIT-F59E0B.svg)](LICENSE)
+
+**简体中文** | [English](README_EN.md)
+
+[为什么做 Shrimp Memory](#-为什么做-shrimp-memory) ·
+[核心架构](#-核心架构演进树而非碎片笔记) ·
+[30 秒启动](#-快速开始) ·
+[演进树控制台](#-可视化演进树控制台) ·
+[MCP 与自动采集](#-mcp-协议与自动采集-hook) ·
+[模型后端](#-模型后端配置)
+
+</div>
+
+---
+
+## 💡 为什么做 Shrimp Memory？
+
+大多数人和 AI 结对编程时，对话都在**一次性消耗**——聊了上万轮架构权衡、排障现场和踩坑结论，关掉窗口就散在风里；换一个模型或新开一个会话，一切又得从零解释。
+
+**Shrimp Memory** 是一个 **Local-first / Self-hosted** 的 Rust 工程时态记忆服务：
+
+- **日常干活即攒资产**：通过 Stop Hook 无感采集每一次 Codex / Antigravity 工程交互，后台静默提纯成可演进的**话题 → 知识系列（`v1 → v2 → v3`）→ 原始证据链**，不需要你刻意写文档或记笔记。
+- **大模型是租来的算力，记忆树才是你带得走的资产**：所有原始对话、标签与知识演进树 **100% 落在你自己的本地单文件 SQLite 或自建 MySQL 中**。今天用 Codex、明天换 Claude / Gemini / 本地模型，新模型连上你的 `/mcp`，第一秒就继承你过去沉淀下来的全部工程上下文。
+- **拒绝“黑盒覆盖”，保留时间与冲突**：工程决策会随时间演化，也会在不同环境并存或冲突。Shrimp Memory 显式建模 `initial` / `version_update` / `parallel` / `conflict` 与可信度等级，并提供内置单二进制 Web 控制台，让 **Agent 通过 MCP 读写，人类通过演进树审阅与校准**。
+
+---
+
+## 🌳 核心架构：演进树，而非碎片笔记
+
+```mermaid
+flowchart LR
+    A["AI Agent<br/>(Codex / Antigravity / Any MCP Client)"] -- "Stop Hook 无感落库<br/>POST /mcp" --> B["prompt_runs<br/>原始对话 · 工具轨迹 · 耗时"]
+    B -- "后台异步摘要与打标<br/>(共享限流 + 兜底任务)" --> C["prompt_run_tags<br/>意图 · 领域 · 阶段 · 决策状态"]
+    C -- "滑窗候选池自动归纳<br/>(版本守卫 + 零空烧去重)" --> D["Topic 话题<br/>↓<br/>Knowledge Series (v1 → v2 → v3 / parallel / conflict)<br/>↓<br/>Source Runs 多对多证据链"]
+    D -- "跨项目混合召回<br/>(SQL历史命中 + BM25 + 版本/可信度加权)" --> A
+    D <-- "可视化浏览 · 校准 · 合并话题<br/>Web Console (/ & /ui)" --> E["Developer<br/>人机共治"]
+```
+
+| 资产层级 | 保存的内容 | 解决什么问题 |
+| --- | --- | --- |
+| **Topic 话题** | 项目内按 `topic_key` 标识的模块、架构或长期议题 | 避免零散记忆无处归档，支持跨话题合并与归档追溯 |
+| **Knowledge Series 知识点** | 同一系列的 `v1 → v2 → v3` 演进，以及并列事实 `parallel` 与冲突 `conflict` | 既能立刻拿到最新结论，也能回溯“当初为什么这么改” |
+| **Source Runs 证据链** | 支撑知识点的原始请求、响应、一句话摘要、结果与标签（多对多关联） | 每条抽象结论都能一键钻取回真实代码现场与完整对话 |
+
+> **召回排序原则**：先通过参数化 SQL 历史关键词召回 + 近期窗口合并候选，再融合 BM25、标签命中与轻量语义相关性；命中的同系列记忆优先展示**最新激活版本**，并按 `线上已验证 > 本地已验证 > 已部署待验证 > 本地已实现 > 计划 / 未知` 梯度加权。
+
+---
+
+## 🖥️ 可视化演进树控制台
+
+单个 Rust 二进制内置完整的 Web 演进树控制台（`/` 或 `/ui`），零前端构建依赖：按项目浏览全部话题与版本链、一键展开支撑每版结论的原始对话与标签、标记**线上已验证 / 弃用**、跨话题校准与合并。
+
+![Shrimp Memory 演进树控制台预览](docs/assets/console-preview.jpg)
+
+| JSON 接口 | 用途 |
+| --- | --- |
+| `GET /api/v1/projects` | 各项目的激活话题数、激活记忆数、总运行数与待提取运行数 |
+| `GET /api/v1/projects/{project}/tree?include_inactive=true&q=...` | 完整项目演进树；搜索命中某版本时自动保留整条版本链 |
+| `GET /api/v1/runs/{run_id}` | 查看单条原始请求、响应、摘要与标签 |
+| `POST /api/v1/memories/{memory_id}/curate` | 校准单条记忆（状态、验证等级、适用环境、备注、迁移话题） |
+| `POST /api/v1/topics/merge` | 合并同项目多个话题及其全部关联记忆，归档来源并保留原因 |
+
+- **访问控制**：设置 `ADMIN_TOKEN` 后，JSON 写接口与两个 MCP 治理工具均要求 `Authorization: Bearer <token>` 或 `X-Admin-Token`（控制台右上角输入后保存在当前标签页 `sessionStorage`）。
+- **公网部署安全**：`ADMIN_TOKEN` 仅保护写接口；若通过公网反代暴露 `/ui` 与 `/api/v1/`，建议在反代层启用认证（如 Nginx Basic Auth）或通过 `ssh -N -L` 隧道访问只读接口。
+
+---
+
+## ⚡ 快速开始
+
+一份代码同时支持 **零依赖本机 SQLite** 和 **云端多端共享 MySQL 8.4**，所有上层 MCP、后台归纳与 Web 控制台行为完全一致。
+
+### 方式一：零依赖本地单机模式（SQLite，30 秒启动）
+
+SQLite 通过 `rusqlite (bundled)` 静态编入二进制，运行时**无需安装 Docker、MySQL 或任何数据库客户端**（源码首次编译需 Rust 工具链与 C 编译器）：
+
+```bash
+cp .env.example .env
+# 编辑 .env，填写 OPENAI_API_KEY 和 OPENAI_MODEL（本机 Ollama / vLLM 可留空 API_KEY）
+cargo run -p shrimp-memory-rs
+```
+
+- 打开演进树控制台：`http://127.0.0.1:7879/`
+- MCP 接入地址：`http://127.0.0.1:7879/mcp`
+- 数据默认落盘到 `~/.shrimp-memory/memory.db`（WAL 模式，自动创建目录与表结构；支持 `SQLITE_PATH` / `SQLITE_URL` 自定义路径，或 `:memory:` 临时运行）。
+- **向后兼容策略**：未显式设置 `STORAGE_BACKEND` 时，优先识别已有 `MYSQL_URL`，其次 `POSTGRES_URL`（驱动预留），两者均为空时自动启用本地 SQLite。
+
+### 方式二：Docker Compose + MySQL 8.4 云端多端同步
+
+需要多台设备共享同一份工程记忆树时，使用根目录 [compose.yaml](compose.yaml) 一键拉起 MySQL 8.4 + Rust 服务（需 Docker Compose v2.23.1+）：
+
+```bash
+cp .env.example .env
+# 编辑 .env，填入模型配置（首次启动前可选设 QUICKSTART_MYSQL_PASSWORD）
+docker compose up -d
+```
+
+- 端口默认仅绑定宿主机 `127.0.0.1:7879`，数据库仅在 Compose 内网可达。
+- 多台开发机通过 SSH 隧道安全共享同一云端记忆库：
+  ```bash
+  ssh -N -L 7879:127.0.0.1:7879 user@cloud-host
+  ```
+  随后各设备的 MCP 客户端统一指向 `http://127.0.0.1:7879/mcp` 即可。
+
+### 方式三：连接已有外部 MySQL（独立 Docker 部署）
+
+已有独立 MySQL 8.x 时，使用 `deploy/server/` 独立部署：
+
+```bash
+cd deploy/server
+cp server.env.example server.env
+# 编辑 server.env，填入 MYSQL_URL、ADMIN_TOKEN 与模型配置
+sh start.sh
+```
+
+- 已有空库时服务启动自动建表并对齐 `utf8mb4_unicode_ci`（无物理外键，全由应用与索引维护）；如需手动初始化库表，直接执行统一脚本 [docs/schema.mysql.sql](docs/schema.mysql.sql)：
+  ```bash
+  mysql --default-character-set=utf8mb4 -u your_mysql_user -p < docs/schema.mysql.sql
+  ```
+- 服务默认仅绑定 `127.0.0.1:7879`；需对外暴露时在 `server.env` 显式设 `SERVER_BIND_HOST=0.0.0.0`。
+
+---
+
+## 🤖 模型后端配置
+
+摘要、打标签与记忆归纳共用同一个 LLM 后端及进程级限流（默认 `LLM_MAX_RPM=20`、`LLM_MAX_CONCURRENCY=1`，遇 429 自动全局冷却并交回持久化 job 延后重试）。
+
+### 默认：OpenAI 兼容 Chat Completions（推荐）
+
+支持所有标准 OpenAI Chat Completions 供应商及本机推理引擎：
+
+```dotenv
+PROMPT_RUN_DIGEST_BACKEND=openai
+OPENAI_BASE_URL=https://api.deepseek.com/chat/completions
+OPENAI_MODEL=deepseek-flash
+OPENAI_API_KEY=YOUR_API_KEY
+```
+
+| 供应商 / 引擎 | `OPENAI_BASE_URL` | `OPENAI_MODEL` 示例 | 说明 |
+| --- | --- | --- | --- |
+| **DeepSeek 官方** | `https://api.deepseek.com/chat/completions` | `deepseek-flash` | [DeepSeek Docs](https://api-docs.deepseek.com/) |
+| **OpenAI** | `https://api.openai.com/v1`（默认） | `gpt-4o-mini` | [OpenAI Docs](https://developers.openai.com/api/docs/models/gpt-4o-mini) |
+| **OpenRouter** | `https://openrouter.ai/api/v1` | `openai/gpt-4o-mini` | [OpenRouter Docs](https://openrouter.ai/openai/gpt-4o-mini/api) |
+| **硅基流动** | `https://api.siliconflow.cn/v1` | 平台对话模型 ID | [SiliconFlow Docs](https://docs.siliconflow.cn/docs/userguide/quickstart) |
+| **本地 Ollama** | `http://127.0.0.1:11434/v1` | `llama3.2` 等本地模型 | `OPENAI_API_KEY=` 可留空；Docker 内用 `host.docker.internal` |
+| **本地 vLLM** | `http://127.0.0.1:8000/v1` | vLLM 服务模型名 | `OPENAI_API_KEY=` 可留空 |
+
+> 可选参数：`OPENAI_MAX_TOKENS=8192`、`OPENAI_TEMPERATURE=0.1`、`OPENAI_TIMEOUT_SECONDS=120`（全部支持 `OPENAI_LLM_*` 别名）。仅记录原始对话不做自动归纳时，设置 `PROMPT_RUN_DIGEST_BACKEND=disabled`。
+
+<details>
+<summary><strong>展开查看：Vertex AI（DeepSeek MaaS / Gemini）与 AI Ping 后端配置</strong></summary>
+
+#### Vertex AI（绑定服务账号的 Google Cloud API Key）
+
+通过 `x-goog-api-key` 请求头认证，无需安装 `gcloud` 或挂载 ADC 文件。先在 GCP 项目启用 `aiplatform.googleapis.com`、为服务账号授予 `roles/aiplatform.user` 并创建受限于 `aiplatform.googleapis.com` 的 authorization key：
+
+```dotenv
+PROMPT_RUN_DIGEST_BACKEND=vertex
+VERTEX_API_KEY=YOUR_VERTEX_API_KEY
+VERTEX_PROJECT_ID=YOUR_GCP_PROJECT_ID
+VERTEX_LOCATION=global
+VERTEX_LLM_MODEL=deepseek-ai/deepseek-v4.1-flash-maas
+VERTEX_LLM_MAX_TOKENS=8192
+VERTEX_LLM_TEMPERATURE=0.1
+VERTEX_LLM_TIMEOUT_SECONDS=120
+```
+
+- DeepSeek V4.1 Flash 填 `deepseek-ai/deepseek-v4.1-flash-maas`（`VERTEX_LOCATION=global`）；Gemini 填 `gemini-…` 或 `google/gemini-…`。
+
+#### AI Ping
+
+```dotenv
+PROMPT_RUN_DIGEST_BACKEND=aiping
+AIPING_API_KEY=YOUR_AIPING_API_KEY
+AIPING_LLM_BASE_URL=https://aiping.cn/api
+AIPING_LLM_MODEL=DeepSeek-V4-Flash
+AIPING_LLM_MAX_TOKENS=8192
+AIPING_LLM_TEMPERATURE=0.1
+AIPING_LLM_TIMEOUT_SECONDS=360
+```
+
+</details>
+
+---
+
+## 🔌 MCP 协议与自动采集 Hook
+
+### 1. Remote MCP 工具面（`POST /mcp`）
+
+服务实现标准 Streamable HTTP MCP，支持 `initialize` / `ping` / `resources/list` / `resources/read`（`memory://protocol`）/ `tools/list` / `tools/call`，并在握手 `initialize.instructions` 中自动下发完整 [MEMORY_PROTOCOL.md](prompts/MEMORY_PROTOCOL.md)。
+
+| 工具名 | 作用 |
+| --- | --- |
+| `memory_record_prompt_run` | 记录一轮真实交互（同步落库，后台异步补写摘要与标签） |
+| `memory_get_current_project_context` | 汇总当前项目活跃记忆、近期运行与高频标签 |
+| `memory_find_similar_work` | 按 `query` 召回记忆与相似历史 run；**省略 `project` 即跨全部项目全历史检索** |
+| `memory_get_topic_knowledge` | 浏览话题与版本链，支持按 `topic_id` / `knowledge_series_id` / `topic_key` 下钻，**`project` 可选** |
+| `memory_summarize_project_activity` | 按主题簇与类型压缩输出近期项目活动摘要 |
+| `memory_get_ingest_health` | 检查近期 run 的摄入完整性、摘要/标签覆盖率与记忆绑定率 |
+| `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | 分页列出并查看原始执行记录与耗时详情 |
+| `memory_tag_prompt_run` / `memory_list_prompt_run_tags` | 人工校准、查询或覆写结构化标签 |
+| `memory_curate_prompt_memory` / `memory_merge_topics` | 校准单条记忆生命周期与合并话题（受 `ADMIN_TOKEN` 保护） |
+
+### 2. 编译并安装采集 CLI（`shrimp-memory-bin`）
+
+```bash
+cargo build --release -p shrimp-memory-bin
+install -m 755 target/release/shrimp-memory-bin ~/.cargo/bin/shrimp-memory-bin
+```
+
+> 两个 Stop hook 默认安全上报到本机 `http://127.0.0.1:7879/mcp`。连接自建远端服务时，显式设置环境变量 `SHRIMP_MEMORY_MCP_URL=https://your-shrimp-memory.example.com/mcp`。
+
+### 3. 接入 Antigravity / Codex
+
+**Antigravity MCP 配置**（`~/.gemini/config/mcp_config.json`，或运行 `agy mcp add shrimpMemory "http://127.0.0.1:7879/mcp?inline_structured=1"`）：
+
+```json
+{
+  "mcpServers": {
+    "shrimpMemory": {
+      "url": "http://127.0.0.1:7879/mcp?inline_structured=1"
+    }
+  }
+}
+```
+
+**Antigravity Stop Hook**（`~/.gemini/config/hooks.json`）：
+
+```json
+{
+  "shrimp-memory-recorder": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "~/.cargo/bin/shrimp-memory-bin antigravity-stop-hook",
+        "timeout": 45
+      }
+    ]
+  }
+}
+```
+
+**Codex** 在 `~/.codex/config.toml` 配置 `[mcp_servers.shrimpMemory]` 指向 `http://127.0.0.1:7879/mcp`，并在 Stop hook 调用 `~/.cargo/bin/shrimp-memory-bin stop-record-prompt-run-hook`。
+
+<details>
+<summary><strong>展开查看：Hook 采集细节、耗时精度与后台任务机制</strong></summary>
+
+- **Codex Stop Hook**：按 `turn_id` 精确匹配会话 transcript，跳过客户端生成输入建议等无 transcript 的内部临时触发；去重状态与诊断日志位于 `~/.codex/log/stop_record_prompt_run.log`。
+- **Antigravity Stop Hook**：解析 camelCase Stop payload，优先读取同目录 `transcript_full.jsonl` 保留完整工具调用；自动跳过 `fullyIdle=false` 的中途暂停事件，默认忽略带 `parentConversationId` 的子智能体会话（`SHRIMP_MEMORY_RECORD_SUBAGENTS=true` 可开启）；内置 4 次退避重试与短连接隔离；日志位于 `~/.gemini/antigravity/log/stop_record_prompt_run.log`。
+- **毫秒级耗时统计**：`prompt_runs.duration_seconds` 使用 `DECIMAL(12,3)`（Rust 侧全链路 `BigDecimal`，不经 `f64`），精确记录本轮请求开始到最终响应完成的总耗时。
+- **8 MiB 请求体上限**：MCP JSON 请求体上限 8 MiB，超限返回 `413 Payload Too Large`。
+- **提示词热定制**：摘要分类提示词位于 [prompts/prompt_run_digest.md](prompts/prompt_run_digest.md)，记忆提取与去重提示词位于 [prompts/prompt_memory_extract.md](prompts/prompt_memory_extract.md) 与 [prompts/prompt_memory_dedup.md](prompts/prompt_memory_dedup.md)，调整标准无需改 Rust 代码。
+- **后台兜底与归纳调度**：
+  - `PROMPT_RUN_DIGEST_JOB_*`：定期扫描漏打标的 `prompt_runs` 并通过租约与重试状态机补齐。
+  - `PROMPT_MEMORY_EXTRACT_JOB_*`：默认每 10 分钟轮转扫描已达归纳门槛（默认 ≥ 3 条未绑定且已打标 run）的项目；开启 `PROMPT_MEMORY_EXTRACT_JOB_FULL_SWEEP=true` 可连续追平历史存量，扫空后零 LLM 调用。
+  - `PROMPT_RUN_LOG_MODE`：`compact`（默认常态精简日志）或 `full`（临时排查打印完整 payload）。
+
+</details>
+
+---
+
+## 📁 仓库结构
+
+```text
+shrimp-memory/
+├── server/                 # Rust 服务端（Salvo HTTP + MCP + Web 控制台 + SQLite/MySQL 存储与后台 Worker）
+├── bin/                    # 客户端采集 CLI（Codex / Antigravity Stop Hook）
+├── prompts/                # MCP 协议说明书与摘要 / 提取 / 去重系统提示词
+├── docs/
+│   ├── schema.mysql.sql    # 完整 MySQL 8.x 建库与 8 表初始化 DDL
+│   └── assets/             # 文档预览图
+├── deploy/server/          # 独立外部 MySQL 生产部署配置与 Dockerfile
+├── compose.yaml            # 根目录一键 Docker Compose (MySQL 8.4 + Server)
+└── LICENSE                 # MIT License
+```
+
+## 📄 License
+
+本项目基于 [MIT License](LICENSE) 开源。

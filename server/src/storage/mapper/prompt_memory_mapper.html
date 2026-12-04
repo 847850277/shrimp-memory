@@ -1,0 +1,252 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化提示词记忆表（知识点及版本）。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS prompt_memories (
+            id VARCHAR(36) PRIMARY KEY COMMENT '提示记忆主键',
+            topic_id VARCHAR(36) NULL COMMENT '归属话题主键（memory_topics.id）',
+            knowledge_series_id VARCHAR(36) NULL COMMENT '知识点系列标识，同系列版本共用',
+            version_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '版本号，从 1 递增',
+            previous_version_id VARCHAR(36) NULL COMMENT '前一版本知识点主键',
+            relation_type VARCHAR(32) NOT NULL DEFAULT 'initial' COMMENT '关系类型：initial/version_update/parallel/conflict',
+            related_memory_id VARCHAR(36) NULL COMMENT '关联或冲突知识点主键',
+            environment VARCHAR(64) NULL COMMENT '适用环境：local/staging/production/ci/general/unknown',
+            fact_time DATETIME(6) NULL COMMENT '事实发生时间',
+            verification_status VARCHAR(32) NOT NULL DEFAULT 'unknown' COMMENT '验证状态：planned/implemented_local/verified_local/deployed_unverified/verified_production/unknown',
+            scope_key VARCHAR(128) NOT NULL COMMENT '记忆作用域标识',
+            project VARCHAR(128) NULL COMMENT '所属项目',
+            title VARCHAR(255) NOT NULL COMMENT '标题',
+            prompt MEDIUMTEXT NOT NULL COMMENT '提示词内容',
+            rationale TEXT NULL COMMENT '记录原因',
+            remark TEXT NULL COMMENT '备注',
+            status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '生命周期状态：active/deprecated/superseded/rejected',
+            invalid_at DATETIME(6) NULL COMMENT '失效时间；为空表示当前仍有效',
+            superseded_by VARCHAR(36) NULL COMMENT '替代它的新提示记忆主键',
+            metadata JSON NOT NULL COMMENT '扩展元数据',
+            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
+            KEY idx_prompt_memories_project_topic_created (project, topic_id, created_at),
+            KEY idx_prompt_memories_series_version (knowledge_series_id, version_no)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词记忆表（知识点与版本）'
+    </update>
+
+    <!-- 幂等写入一条提示词记忆记录（任务重试不重复报错）。 -->
+    <insert id="insert">
+        INSERT INTO prompt_memories (
+            id, topic_id, knowledge_series_id, version_no, previous_version_id,
+            relation_type, related_memory_id, environment, fact_time, verification_status,
+            scope_key, project, title, prompt, rationale, remark, status, invalid_at,
+            superseded_by, metadata, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.topic_id},
+            #{args.knowledge_series_id},
+            #{args.version_no},
+            #{args.previous_version_id},
+            #{args.relation_type},
+            #{args.related_memory_id},
+            #{args.environment},
+            #{args.fact_time},
+            #{args.verification_status},
+            #{args.scope_key},
+            #{args.project},
+            #{args.title},
+            #{args.prompt},
+            #{args.rationale},
+            #{args.remark},
+            #{args.status},
+            #{args.invalid_at},
+            #{args.superseded_by},
+            #{args.metadata},
+            #{args.created_at}
+        )
+        ON DUPLICATE KEY UPDATE
+            topic_id = COALESCE(topic_id, VALUES(topic_id)),
+            knowledge_series_id = COALESCE(knowledge_series_id, VALUES(knowledge_series_id))
+    </insert>
+
+    <!-- 更新提示记忆生命周期字段。 -->
+    <update id="update_lifecycle">
+        UPDATE prompt_memories
+        SET
+            status = #{args.status},
+            invalid_at = #{args.invalid_at},
+            superseded_by = #{args.superseded_by}
+        WHERE id = #{args.id}
+    </update>
+
+    <sql id="memory_columns">
+        `id,
+            topic_id,
+            knowledge_series_id,
+            version_no,
+            previous_version_id,
+            relation_type,
+            related_memory_id,
+            environment,
+            CASE
+                WHEN fact_time IS NULL THEN NULL
+                ELSE DATE_FORMAT(fact_time, '%Y-%m-%d %H:%i:%s.%f')
+            END AS fact_time,
+            verification_status,
+            scope_key,
+            project,
+            title,
+            prompt,
+            rationale,
+            remark,
+            status,
+            CASE
+                WHEN invalid_at IS NULL THEN NULL
+                ELSE DATE_FORMAT(invalid_at, '%Y-%m-%d %H:%i:%s.%f')
+            END AS invalid_at,
+            superseded_by,
+            CAST(metadata AS CHAR) AS metadata,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at `
+    </sql>
+
+    <sql id="active_recall_scope">
+        ` WHERE status = 'active' AND invalid_at IS NULL `
+        <if test="query.project != null">
+            ` AND project = #{query.project} `
+        </if>
+    </sql>
+
+    <select id="recall">
+        <if test="query.context_order == false">
+            `WITH recent AS (
+                SELECT id AS candidate_id, COALESCE(NULLIF(knowledge_series_id, ''), id) AS series_id
+                FROM prompt_memories `
+            <include refid="active_recall_scope"></include>
+            <if test="query.memory_id != null">
+                ` AND id = #{query.memory_id} `
+            </if>
+            ` ORDER BY created_at DESC, id DESC LIMIT #{query.limit}) `
+            <if test="patterns.len() > 0 && query.memory_id == null">
+                <!-- Keep the strongest literal matches before filling the history budget with broader terms. -->
+                `, keyword_matches AS (
+                    SELECT m.id AS candidate_id, COALESCE(NULLIF(m.knowledge_series_id, ''), m.id) AS series_id,
+                           CASE `
+                <foreach collection="patterns" item="pattern" index="priority">
+                    ` WHEN m.title LIKE #{pattern} ESCAPE '!' OR m.prompt LIKE #{pattern} ESCAPE '!'
+                        OR m.scope_key LIKE #{pattern} ESCAPE '!' OR m.rationale LIKE #{pattern} ESCAPE '!'
+                        OR m.remark LIKE #{pattern} ESCAPE '!' OR t.title LIKE #{pattern} ESCAPE '!'
+                        OR t.topic_key LIKE #{pattern} ESCAPE '!' THEN #{priority} `
+                </foreach>
+                ` END AS match_priority
+                    FROM prompt_memories m LEFT JOIN memory_topics t
+                      ON t.id = m.topic_id AND t.project = m.project AND t.status = 'active'
+                    WHERE m.status = 'active' AND m.invalid_at IS NULL `
+                <if test="query.project != null">
+                    ` AND m.project = #{query.project} `
+                </if>
+                ` HAVING match_priority IS NOT NULL
+                    ORDER BY match_priority, m.created_at DESC, m.id DESC LIMIT #{keyword_limit}) `
+            </if>
+        </if>
+        `SELECT `
+        <include refid="memory_columns"></include>
+        <if test="query.context_order == false">
+            <!-- Merge bounded IDs before loading bodies. Series heads still see every active version. -->
+            `, GREATEST(prompt_memories.version_no,
+                    COALESCE((SELECT MAX(v.version_no) FROM prompt_memories v
+                        WHERE v.knowledge_series_id = candidates.series_id AND v.project <=> prompt_memories.project
+                          AND v.status = 'active' AND v.invalid_at IS NULL), 0),
+                    COALESCE((SELECT root.version_no FROM prompt_memories root
+                        WHERE root.id = candidates.series_id AND (root.knowledge_series_id IS NULL OR root.knowledge_series_id = '')
+                          AND root.project <=> prompt_memories.project AND root.status = 'active' AND root.invalid_at IS NULL), 0)
+                ) AS latest_version_no
+              FROM prompt_memories JOIN (SELECT candidate_id, series_id FROM recent `
+            <if test="patterns.len() > 0 && query.memory_id == null">
+                ` UNION DISTINCT SELECT candidate_id, series_id FROM keyword_matches `
+            </if>
+            ` ) AS candidates ON candidates.candidate_id = prompt_memories.id
+              ORDER BY prompt_memories.created_at DESC, prompt_memories.id DESC `
+        </if>
+        <if test="query.context_order">
+            `, heads.latest_version_no FROM prompt_memories JOIN (
+                  SELECT project AS series_project, COALESCE(NULLIF(knowledge_series_id, ''), id) AS series_id,
+                         MAX(version_no) AS latest_version_no FROM prompt_memories `
+            <include refid="active_recall_scope"></include>
+            ` GROUP BY project, series_id
+              ) AS heads ON heads.series_project <=> prompt_memories.project
+                 AND heads.series_id = COALESCE(NULLIF(knowledge_series_id, ''), id) `
+            <include refid="active_recall_scope"></include>
+            <if test="query.memory_id != null">
+                ` AND id = #{query.memory_id} `
+            </if>
+            ` ORDER BY (version_no = heads.latest_version_no) DESC,
+                FIELD(verification_status, 'implemented_local', 'deployed_unverified', 'verified_local', 'verified_production') DESC,
+                version_no DESC, created_at DESC, id DESC LIMIT #{query.limit} `
+        </if>
+    </select>
+
+    <sql id="memory_filters">
+        ` 1 = 1 `
+        <if test="query.id != null && query.id != ''">
+            ` AND id = #{query.id} `
+        </if>
+        <if test="query.topic_id != null && query.topic_id != ''">
+            ` AND topic_id = #{query.topic_id} `
+        </if>
+        <if test="query.knowledge_series_id != null && query.knowledge_series_id != ''">
+            ` AND (knowledge_series_id = #{query.knowledge_series_id} OR ((knowledge_series_id IS NULL OR knowledge_series_id = '') AND id = #{query.knowledge_series_id})) `
+        </if>
+        <if test="query.scope_key != null && query.scope_key != ''">
+            ` AND scope_key = #{query.scope_key} `
+        </if>
+        <if test="query.project != null && query.project != ''">
+            ` AND project = #{query.project} `
+        </if>
+        <if test="query.status != null && query.status != ''">
+            ` AND status = #{query.status} `
+        </if>
+        <if test="query.include_inactive == false">
+            ` AND status = 'active' AND invalid_at IS NULL `
+        </if>
+    </sql>
+
+    <!-- Match registered topics before paging. Rows without an active catalog entry use the Rust legacy key rules. -->
+    <select id="topic_key_page">
+        `SELECT `
+        <include refid="memory_columns"></include>
+        `, t.catalog_key FROM prompt_memories
+          LEFT JOIN (SELECT id AS catalog_id, project AS catalog_project, topic_key AS catalog_key
+                     FROM memory_topics WHERE status = 'active') t
+            ON t.catalog_id = prompt_memories.topic_id AND t.catalog_project = prompt_memories.project `
+        <where>
+            <include refid="memory_filters"></include>
+            ` AND (t.catalog_key = #{query.topic_key} OR t.catalog_key IS NULL) `
+            <if test="before_id != null">
+                ` AND (created_at < #{before_time} OR (created_at = #{before_time} AND id < #{before_id})) `
+            </if>
+        </where>
+        ` ORDER BY created_at DESC, id DESC LIMIT #{page_size} `
+    </select>
+
+    <!-- 按话题、系列、作用域和项目读取提示记忆。 -->
+    <select id="query">
+        `SELECT `
+        <include refid="memory_columns"></include>
+        ` FROM prompt_memories`
+        <where>
+            <include refid="memory_filters"></include>
+        </where>
+        ` ORDER BY created_at DESC, id DESC LIMIT #{query.limit} `
+    </select>
+
+    <!-- 扫描存在 active 提示记忆的项目。 -->
+    <select id="find_active_projects">
+        SELECT
+            project
+        FROM prompt_memories
+        WHERE status = 'active'
+          AND invalid_at IS NULL
+          AND project IS NOT NULL
+          AND project != ''
+        GROUP BY project
+        ORDER BY MIN(created_at) ASC
+        LIMIT #{args.limit}
+    </select>
+</mapper>

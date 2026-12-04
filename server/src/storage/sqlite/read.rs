@@ -1,0 +1,276 @@
+use anyhow::Result;
+use async_trait::async_trait;
+use rusqlite::{params_from_iter, types::Value, Connection, Row};
+
+use super::{console, limit, rows, timestamp, SqliteStore};
+use crate::{
+    domain::{MemoryTopic, PromptMemory, PromptMemorySource, PromptRun, PromptRunTag},
+    storage::{model::parse_mysql_datetime_from_east8, query::*, TimelineReadStore},
+};
+
+#[async_trait]
+impl TimelineReadStore for SqliteStore {
+    async fn query(&self, query: TimelineReadQuery) -> Result<TimelineReadResult> {
+        self.run(move |db| {
+            use TimelineReadQuery as Q;
+            use TimelineReadResult as R;
+            Ok(match query {
+                Q::MemoryTopics(q) => R::MemoryTopics(topics(db, &q)?),
+                Q::PromptMemories(q) => R::PromptMemories(memories(db, &q)?),
+                Q::PromptMemorySources(q) => R::PromptMemorySources(sources(db, &q)?),
+                Q::PromptRuns(q) => R::PromptRuns(runs(db, &q)?),
+                Q::PromptRunTags(q) => R::PromptRunTags(tags(db, &q)?),
+                Q::RecallMemories(q) => R::RecallMemories(recall(db, &q)?),
+                Q::ProjectStats => R::ProjectStats(console::stats(db)?),
+                Q::ProjectTree {
+                    project,
+                    include_inactive,
+                    q,
+                } => {
+                    let tx = db.transaction()?;
+                    let tree = console::tree(&tx, &project, include_inactive, &q)?;
+                    tx.commit()?;
+                    R::ProjectTree(tree)
+                }
+            })
+        })
+        .await
+    }
+}
+
+/// Only SQL fragments from the store enter the statement. All caller values,
+/// including lists (via json_each), remain bound parameters.
+struct Select {
+    sql: String,
+    args: Vec<Value>,
+}
+
+impl Select {
+    fn new(from: &str) -> Self {
+        Self {
+            sql: format!("{from} WHERE 1=1"),
+            args: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, value: impl Into<Value>) -> String {
+        self.args.push(value.into());
+        format!("?{}", self.args.len())
+    }
+
+    fn eq(&mut self, field: &str, value: &Option<String>) {
+        if let Some(value) = value.as_ref().filter(|v| !v.is_empty()) {
+            let p = self.bind(value.clone());
+            self.sql.push_str(&format!(" AND {field} = {p}"));
+        }
+    }
+
+    fn list(&mut self, field: &str, ids: &[String]) -> Result<()> {
+        if !ids.is_empty() {
+            let p = self.bind(serde_json::to_string(ids)?);
+            self.sql.push_str(&format!(
+                " AND {field} IN (SELECT value FROM json_each({p}))"
+            ));
+        }
+        Ok(())
+    }
+
+    fn page<T>(
+        mut self,
+        db: &Connection,
+        order: &str,
+        count: u64,
+        decode: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Vec<T>> {
+        let p = self.bind(limit(count));
+        self.sql.push_str(&format!(" ORDER BY {order} LIMIT {p}"));
+        rows(db, &self.sql, params_from_iter(self.args), decode)
+    }
+}
+
+pub(super) fn topics(db: &Connection, q: &MemoryTopicReadQuery) -> Result<Vec<MemoryTopic>> {
+    let mut s = Select::new("SELECT * FROM memory_topics");
+    s.list("id", &q.ids)?;
+    s.eq("id", &q.id);
+    s.eq("project", &q.project);
+    s.eq("topic_key", &q.topic_key);
+    s.eq("status", &q.status);
+    s.page(
+        db,
+        "updated_at DESC, created_at DESC, id DESC",
+        q.limit,
+        rows::memory_topic,
+    )
+}
+
+pub(super) fn memories(db: &Connection, q: &PromptMemoryReadQuery) -> Result<Vec<PromptMemory>> {
+    let from = if q.topic_key.is_some() {
+        "SELECT m.* FROM prompt_memories m LEFT JOIN memory_topics t ON t.id=m.topic_id AND t.project=m.project AND t.status='active'"
+    } else {
+        "SELECT m.* FROM prompt_memories m"
+    };
+    let mut s = Select::new(from);
+    s.eq("m.id", &q.id);
+    s.eq("m.topic_id", &q.topic_id);
+    s.eq(
+        "coalesce(nullif(m.knowledge_series_id,''),m.id)",
+        &q.knowledge_series_id,
+    );
+    s.eq("m.scope_key", &q.scope_key);
+    s.eq("m.project", &q.project);
+    s.eq("m.status", &q.status);
+    if let Some(key) = &q.topic_key {
+        let p = s.bind(key.clone());
+        s.sql.push_str(&format!(" AND coalesce(t.topic_key,legacy_topic_key(
+            CASE WHEN json_type(m.metadata,'$.topic_key')='text' THEN json_extract(m.metadata,'$.topic_key') END,m.scope_key)) = {p}"));
+    }
+    if !q.include_inactive {
+        s.sql
+            .push_str(" AND m.status='active' AND m.invalid_at IS NULL");
+    }
+    s.page(
+        db,
+        "m.created_at DESC, m.id DESC",
+        q.limit,
+        rows::prompt_memory,
+    )
+}
+
+fn sources(db: &Connection, q: &PromptMemorySourceReadQuery) -> Result<Vec<PromptMemorySource>> {
+    let mut s = Select::new("SELECT * FROM prompt_memory_sources");
+    s.list("prompt_memory_id", &q.prompt_memory_ids)?;
+    s.eq("prompt_memory_id", &q.prompt_memory_id);
+    s.eq("prompt_run_id", &q.prompt_run_id);
+    s.eq("project", &q.project);
+    s.eq("relation_role", &q.relation_role);
+    s.page(
+        db,
+        "created_at DESC, id DESC",
+        q.limit,
+        rows::prompt_memory_source,
+    )
+}
+
+fn runs(db: &Connection, q: &PromptRunReadQuery) -> Result<Vec<PromptRun>> {
+    let mut s = Select::new("SELECT r.* FROM prompt_runs r");
+    s.list("r.id", &q.ids)?;
+    s.eq("r.id", &q.id);
+    if let Some(id) = q.prompt_memory_id.as_ref().filter(|v| !v.is_empty()) {
+        let p = s.bind(id.clone());
+        s.sql.push_str(&format!(
+            " AND (r.prompt_memory_id={p} OR EXISTS (SELECT 1 FROM prompt_memory_sources s
+            WHERE s.prompt_run_id=r.id AND s.prompt_memory_id={p}))"
+        ));
+    }
+    s.eq("r.project", &q.project);
+    s.eq("r.session_id", &q.session_id);
+    s.eq("r.source", &q.source);
+    s.eq("r.outcome", &q.outcome);
+    if let (Some(at), Some(id)) = (&q.before_created_at, &q.before_id) {
+        if !at.is_empty() && !id.is_empty() {
+            // The public cursor has always used a UTC+8 wall clock.
+            let at = s.bind(timestamp(parse_mysql_datetime_from_east8(at)?));
+            let id = s.bind(id.clone());
+            s.sql
+                .push_str(&format!(" AND (r.created_at,r.id) < ({at},{id})"));
+        }
+    }
+    let order = if q.order == "oldest" {
+        "r.created_at, r.id"
+    } else {
+        "r.created_at DESC, r.id DESC"
+    };
+    s.page(db, order, q.limit, rows::prompt_run)
+}
+
+fn tags(db: &Connection, q: &PromptRunTagReadQuery) -> Result<Vec<PromptRunTag>> {
+    let mut s = Select::new("SELECT * FROM prompt_run_tags");
+    s.list("prompt_run_id", &q.prompt_run_ids)?;
+    s.eq("id", &q.id);
+    s.eq("prompt_run_id", &q.prompt_run_id);
+    s.eq("prompt_memory_id", &q.prompt_memory_id);
+    s.eq("project", &q.project);
+    s.eq("tag_type", &q.tag_type);
+    s.eq("tag_value", &q.tag_value);
+    s.eq("source", &q.source);
+    s.eq("status", &q.status);
+    s.page(
+        db,
+        "created_at DESC, id DESC",
+        q.limit,
+        rows::prompt_run_tag,
+    )
+}
+
+fn like_pattern(term: &str) -> String {
+    let mut pattern = String::from("%");
+    for c in term.chars() {
+        if matches!(c, '%' | '_' | '\\') {
+            pattern.push('\\');
+        }
+        pattern.push(c);
+    }
+    pattern.push('%');
+    pattern
+}
+
+fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<(PromptMemory, u32)>> {
+    // Only compact IDs and series heads are grouped. Bodies are returned for
+    // bounded candidates, while the head sees versions outside both windows.
+    let mut active = Select::new(
+        "SELECT id, project, coalesce(nullif(knowledge_series_id,''),id) AS series,
+        version_no, verification_status, created_at FROM prompt_memories",
+    );
+    active
+        .sql
+        .push_str(" AND status='active' AND invalid_at IS NULL");
+    active.eq("project", &q.project);
+    let mut sql = format!(
+        "WITH active AS ({}), heads AS (
+        SELECT project,series,max(version_no) AS latest FROM active GROUP BY project,series)
+        ",
+        active.sql
+    );
+    let id_filter = q
+        .memory_id
+        .as_ref()
+        .map(|id| format!(" WHERE a.id={}", active.bind(id.clone())))
+        .unwrap_or_default();
+    let count = active.bind(limit(q.limit));
+    let join_heads = "JOIN heads h ON h.project IS a.project AND h.series=a.series";
+    if q.context_order {
+        sql.push_str(&format!("SELECT m.*, h.latest FROM active a {join_heads}
+            JOIN prompt_memories m ON m.id=a.id {id_filter} ORDER BY (a.version_no=h.latest) DESC,
+            verification_rank(a.verification_status) DESC, a.version_no DESC, a.created_at DESC, a.id DESC LIMIT {count}"));
+    } else {
+        sql.push_str(&format!(", recent AS (SELECT a.id FROM active a {id_filter} ORDER BY a.created_at DESC,a.id DESC LIMIT {count})"));
+        let mut candidates = "SELECT id FROM recent".to_string();
+        if q.memory_id.is_none() && !q.search_terms.is_empty() {
+            let patterns: Vec<_> = q
+                .search_terms
+                .iter()
+                .filter(|s| !s.is_empty())
+                .take(8)
+                .map(|s| like_pattern(s))
+                .collect();
+            let terms = active.bind(serde_json::to_string(&patterns)?);
+            let budget = active.bind(limit(q.keyword_limit()));
+            sql.push_str(&format!(r", hits AS (SELECT a.id FROM active a JOIN prompt_memories m ON m.id=a.id
+                LEFT JOIN memory_topics t ON t.id=m.topic_id AND t.project=m.project AND t.status='active'
+                CROSS JOIN json_each({terms}) k
+                WHERE m.title LIKE k.value ESCAPE '\' OR m.prompt LIKE k.value ESCAPE '\'
+                    OR m.scope_key LIKE k.value ESCAPE '\' OR m.rationale LIKE k.value ESCAPE '\'
+                    OR m.remark LIKE k.value ESCAPE '\' OR t.title LIKE k.value ESCAPE '\'
+                    OR t.topic_key LIKE k.value ESCAPE '\'
+                GROUP BY a.id ORDER BY min(k.key), a.created_at DESC, a.id DESC LIMIT {budget})"));
+            candidates.push_str(" UNION SELECT id FROM hits");
+        }
+        sql.push_str(&format!(
+            " SELECT m.*, h.latest FROM ({candidates}) c JOIN active a ON c.id=a.id
+            {join_heads} JOIN prompt_memories m ON m.id=a.id ORDER BY a.created_at DESC,a.id DESC"
+        ));
+    }
+    rows(db, &sql, params_from_iter(active.args), |r| {
+        Ok((rows::prompt_memory(r)?, r.get("latest")?))
+    })
+}

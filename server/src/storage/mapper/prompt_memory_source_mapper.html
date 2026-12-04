@@ -1,0 +1,71 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化知识点与 prompt_run 的多对多来源关联表。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS prompt_memory_sources (
+            id VARCHAR(36) PRIMARY KEY COMMENT '关联主键（按 memory_id + run_id 确定性生成）',
+            prompt_memory_id VARCHAR(36) NOT NULL COMMENT '知识点主键',
+            prompt_run_id VARCHAR(36) NOT NULL COMMENT '来源执行记录主键',
+            project VARCHAR(128) NULL COMMENT '所属项目快照',
+            relation_role VARCHAR(32) NOT NULL DEFAULT 'evidence' COMMENT '来源角色：evidence / confirmation / conflict',
+            created_at DATETIME(6) NOT NULL COMMENT '关联创建时间',
+            UNIQUE KEY uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id),
+            KEY idx_prompt_memory_sources_run (prompt_run_id),
+            KEY idx_prompt_memory_sources_project_memory (project, prompt_memory_id)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='知识点与 prompt_run 多对多来源关联表'
+    </update>
+
+    <!-- 幂等写入来源关联。 -->
+    <insert id="upsert">
+        INSERT INTO prompt_memory_sources (
+            id, prompt_memory_id, prompt_run_id, project, relation_role, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.prompt_memory_id},
+            #{args.prompt_run_id},
+            #{args.project},
+            #{args.relation_role},
+            #{args.created_at}
+        )
+        ON DUPLICATE KEY UPDATE
+            relation_role = CASE
+                WHEN relation_role = 'evidence' THEN relation_role
+                ELSE VALUES(relation_role)
+            END
+    </insert>
+
+    <!-- 按知识点、执行记录或项目查询来源关联。 -->
+    <select id="query">
+        `SELECT
+            id,
+            prompt_memory_id,
+            prompt_run_id,
+            project,
+            relation_role,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_memory_sources`
+        <where>
+            ` 1 = 1 `
+            <if test="query.prompt_memory_ids.len() > 0">
+                ` AND prompt_memory_id IN `
+                <foreach collection="query.prompt_memory_ids" item="id" open="(" close=")" separator=",">
+                    #{id}
+                </foreach>
+            </if>
+            <if test="query.prompt_memory_id != null && query.prompt_memory_id != ''">
+                ` AND prompt_memory_id = #{query.prompt_memory_id} `
+            </if>
+            <if test="query.prompt_run_id != null && query.prompt_run_id != ''">
+                ` AND prompt_run_id = #{query.prompt_run_id} `
+            </if>
+            <if test="query.project != null && query.project != ''">
+                ` AND project = #{query.project} `
+            </if>
+            <if test="query.relation_role != null && query.relation_role != ''">
+                ` AND relation_role = #{query.relation_role} `
+            </if>
+        </where>
+        ` ORDER BY created_at DESC LIMIT #{query.limit} `
+    </select>
+</mapper>

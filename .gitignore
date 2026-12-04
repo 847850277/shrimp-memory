@@ -1,0 +1,17 @@
+/target
+.env
+.env.*
+/deploy/server/server.env
+*.ab.env
+.idea
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.pem
+*.key
+
+# Keep configuration templates available at every directory depth.
+!**/.env.example
+!**/*.env.example

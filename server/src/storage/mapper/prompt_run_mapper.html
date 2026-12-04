@@ -1,0 +1,211 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化提示词执行记录表。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS prompt_runs (
+            id VARCHAR(36) PRIMARY KEY COMMENT '执行记录主键',
+            prompt_memory_id VARCHAR(36) NULL COMMENT '兼容主归属提示记忆主键（完整多对多关系见 prompt_memory_sources）',
+            source VARCHAR(64) NOT NULL COMMENT '执行来源，例如 codex、mcp、idea',
+            session_id VARCHAR(128) NULL COMMENT '所属会话 ID',
+            project VARCHAR(128) NULL COMMENT '所属项目',
+            request_text MEDIUMTEXT NOT NULL COMMENT '实际请求内容',
+            response_text MEDIUMTEXT NULL COMMENT '模型回复内容',
+            response_summary TEXT NULL COMMENT '回复摘要；启用 LLM digest 时会写入一句话上下文摘要',
+            feedback TEXT NULL COMMENT '人工或系统反馈',
+            outcome VARCHAR(64) NULL COMMENT '执行结果，例如 success、failed、partial',
+            duration_seconds DECIMAL(12,3) NULL COMMENT '本轮请求开始到最终响应完成的总耗时，单位秒，精确到毫秒，包含工具执行和等待',
+            metadata JSON NOT NULL COMMENT '扩展元数据，可包含 llm_digest_v1 分类卡片',
+            memory_extracted_at DATETIME(6) NULL COMMENT '首次绑定知识点证据的时间',
+            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
+            KEY idx_prompt_runs_prompt_memory_created_at (prompt_memory_id, created_at),
+            KEY idx_prompt_runs_prompt_memory_project_created_at (prompt_memory_id, project, created_at),
+            KEY idx_prompt_runs_project_extracted_created_at (project, memory_extracted_at, created_at),
+            KEY idx_prompt_runs_session_created_at (session_id, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词执行记录表'
+    </update>
+
+    <!-- 写入一条提示词执行记录；重复主键由存储层处理，其他错误正常上报。 -->
+    <insert id="insert">
+        INSERT INTO prompt_runs (
+            id, prompt_memory_id, source, session_id, project, request_text, response_text,
+            response_summary, feedback, outcome, duration_seconds, metadata, memory_extracted_at, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.prompt_memory_id},
+            #{args.source},
+            #{args.session_id},
+            #{args.project},
+            #{args.request_text},
+            #{args.response_text},
+            #{args.response_summary},
+            #{args.feedback},
+            #{args.outcome},
+            #{args.duration_seconds},
+            #{args.metadata},
+            #{args.memory_extracted_at},
+            #{args.created_at}
+        )
+    </insert>
+
+    <!-- 后台 LLM digest 任务补写一句话摘要和 metadata。 -->
+    <update id="update_digest">
+        UPDATE prompt_runs
+        SET
+            response_summary = #{args.response_summary},
+            metadata = #{args.metadata}
+        WHERE id = #{args.id}
+    </update>
+
+    <!-- 兼容回填主归属记忆 ID：仅当原字段为空时补齐，避免多知识点场景互相覆盖。 -->
+    <update id="bind_prompt_memory">
+        UPDATE prompt_runs
+        SET prompt_memory_id = #{args.prompt_memory_id}
+        WHERE id = #{args.id}
+          AND (prompt_memory_id IS NULL OR prompt_memory_id = '')
+    </update>
+
+    <!-- 标记 run 已完成记忆提取扫描。 -->
+    <update id="mark_memory_extracted">
+        `UPDATE prompt_runs SET memory_extracted_at = #{args.memory_extracted_at}
+        WHERE memory_extracted_at IS NULL AND id IN `
+        <foreach collection="args.ids" item="id" open="(" close=")" separator=",">
+            #{id}
+        </foreach>
+    </update>
+
+    <!-- 按提示记忆、会话和项目读取执行记录。 -->
+    <select id="query">
+        `SELECT
+            id,
+            prompt_memory_id,
+            source,
+            session_id,
+            project,
+            request_text,
+            response_text,
+            response_summary,
+            feedback,
+            outcome,
+            duration_seconds,
+            CAST(metadata AS CHAR) AS metadata,
+            CASE
+                WHEN memory_extracted_at IS NULL THEN NULL
+                ELSE DATE_FORMAT(memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f')
+            END AS memory_extracted_at,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_runs`
+        <where>
+            ` 1 = 1 `
+            <if test="query.ids.len() > 0">
+                ` AND id IN `
+                <foreach collection="query.ids" item="id" open="(" close=")" separator=",">
+                    #{id}
+                </foreach>
+            </if>
+            <if test="query.id != null && query.id != ''">
+                ` AND id = #{query.id} `
+            </if>
+            <if test="query.prompt_memory_id != null && query.prompt_memory_id != ''">
+                ` AND (
+                    prompt_memory_id = #{query.prompt_memory_id}
+                    OR EXISTS (
+                        SELECT 1 FROM prompt_memory_sources pms
+                        WHERE pms.prompt_run_id = prompt_runs.id
+                          AND pms.prompt_memory_id = #{query.prompt_memory_id}
+                    )
+                ) `
+            </if>
+            <if test="query.session_id != null && query.session_id != ''">
+                ` AND session_id = #{query.session_id} `
+            </if>
+            <if test="query.project != null && query.project != ''">
+                ` AND project = #{query.project} `
+            </if>
+            <if test="query.source != null && query.source != ''">
+                ` AND source = #{query.source} `
+            </if>
+            <if test="query.outcome != null && query.outcome != ''">
+                ` AND outcome = #{query.outcome} `
+            </if>
+            <if test="query.before_created_at != null && query.before_created_at != '' && query.before_id != null && query.before_id != ''">
+                ` AND (
+                    created_at < #{query.before_created_at}
+                    OR (created_at = #{query.before_created_at} AND id < #{query.before_id})
+                ) `
+            </if>
+        </where>
+        <if test="query.order == 'oldest'">
+            ` ORDER BY created_at ASC, id ASC LIMIT #{query.limit} `
+        </if>
+        <if test="query.order != 'oldest'">
+            ` ORDER BY created_at DESC, id DESC LIMIT #{query.limit} `
+        </if>
+    </select>
+
+    <!--
+        prompt_memory 自动归纳 worker：基于 memory_extracted_at IS NULL 扫描待归纳项目，
+        支持通过 project_filter 聚焦单个项目（用于 A/B 回放测试）。
+    -->
+    <select id="find_unbound_projects">
+        `SELECT
+            r.project
+        FROM prompt_runs r
+        LEFT JOIN (
+            SELECT
+                project,
+                MAX(updated_at) AS last_extract_activity_at
+            FROM prompt_memory_extract_jobs
+            GROUP BY project
+        ) extract_activity
+          ON extract_activity.project = r.project
+        WHERE r.memory_extracted_at IS NULL
+          AND r.project IS NOT NULL
+          AND r.project != ''
+          AND EXISTS (SELECT 1 FROM prompt_run_tags t
+                      WHERE t.prompt_run_id = r.id AND t.status = 'active')`
+        <if test="args.project_filter != null && args.project_filter != ''">
+            ` AND r.project = #{args.project_filter} `
+        </if>
+        `GROUP BY r.project, extract_activity.last_extract_activity_at
+        HAVING COUNT(*) >= #{args.min_selected_runs}
+        ORDER BY
+            CASE WHEN extract_activity.last_extract_activity_at IS NULL THEN 0 ELSE 1 END ASC,
+            extract_activity.last_extract_activity_at ASC,
+            MIN(r.created_at) ASC, r.project ASC
+        LIMIT #{args.limit} OFFSET #{args.offset}`
+    </select>
+
+    <!-- 按时间和 ID 读取有 active 标签的待归纳记录，包含用于判断尾窗的探测行。 -->
+    <select id="find_unbound_oldest_by_project">
+        `SELECT
+            id,
+            prompt_memory_id,
+            source,
+            session_id,
+            project,
+            request_text,
+            response_text,
+            response_summary,
+            feedback,
+            outcome,
+            duration_seconds,
+            CAST(metadata AS CHAR) AS metadata,
+            CASE
+                WHEN memory_extracted_at IS NULL THEN NULL
+                ELSE DATE_FORMAT(memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f')
+            END AS memory_extracted_at,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_runs
+        WHERE memory_extracted_at IS NULL
+          AND project = #{args.project}
+          AND EXISTS (SELECT 1 FROM prompt_run_tags t
+                      WHERE t.prompt_run_id = prompt_runs.id AND t.status = 'active')`
+        <if test="args.after_created_at != null">
+            ` AND (prompt_runs.created_at > #{args.after_created_at}
+                   OR (prompt_runs.created_at = #{args.after_created_at} AND prompt_runs.id > #{args.after_id})) `
+        </if>
+        ` ORDER BY prompt_runs.created_at ASC, prompt_runs.id ASC LIMIT #{args.limit} `
+    </select>
+</mapper>

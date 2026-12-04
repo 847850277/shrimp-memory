@@ -1,0 +1,207 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化 prompt_run digest/tag 兜底任务表。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS prompt_run_digest_jobs (
+            id VARCHAR(36) PRIMARY KEY COMMENT 'job 主键，按 prompt_run_id 确定性生成',
+            prompt_run_id VARCHAR(36) NOT NULL COMMENT '需要生成 digest/tag 的 prompt_run',
+            project VARCHAR(128) NULL COMMENT '所属项目快照',
+            prompt_memory_id VARCHAR(36) NULL COMMENT '归属提示记忆快照',
+            status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '任务状态：pending/running/succeeded/failed/dead',
+            attempt_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'job 级尝试次数',
+            max_attempts INT UNSIGNED NOT NULL DEFAULT 6 COMMENT 'job 级最大尝试次数',
+            next_retry_at DATETIME(6) NOT NULL COMMENT '下次允许兜底 worker 认领的时间',
+            locked_at DATETIME(6) NULL COMMENT '当前租约开始时间',
+            locked_by VARCHAR(128) NULL COMMENT '当前处理该任务的 worker 标识',
+            last_error TEXT NULL COMMENT '最近一次失败原因',
+            generated_by VARCHAR(64) NOT NULL DEFAULT 'digest_backfill' COMMENT '触发来源，例如 save_prompt_run 或 digest_backfill',
+            metadata JSON NOT NULL COMMENT '扩展元数据',
+            created_at DATETIME(6) NOT NULL COMMENT '业务创建时间',
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
+            KEY idx_prompt_run_digest_jobs_status_retry (status, next_retry_at, created_at),
+            KEY idx_prompt_run_digest_jobs_prompt_run (prompt_run_id),
+            KEY idx_prompt_run_digest_jobs_project_status (project, status, next_retry_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='prompt_run digest/tag 生成兜底任务表'
+    </update>
+
+    <!-- 幂等登记一个 digest job；只有 succeeded 但无 active tag 的异常状态会被兜底扫描拉回 pending。 -->
+    <insert id="upsert">
+        INSERT INTO prompt_run_digest_jobs (
+            id, prompt_run_id, project, prompt_memory_id, status, attempt_count, max_attempts,
+            next_retry_at, locked_at, locked_by, last_error, generated_by, metadata, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.prompt_run_id},
+            #{args.project},
+            #{args.prompt_memory_id},
+            #{args.status},
+            #{args.attempt_count},
+            #{args.max_attempts},
+            #{args.next_retry_at},
+            #{args.locked_at},
+            #{args.locked_by},
+            #{args.last_error},
+            #{args.generated_by},
+            #{args.metadata},
+            #{args.created_at}
+        )
+        ON DUPLICATE KEY UPDATE
+            prompt_run_id = VALUES(prompt_run_id),
+            project = VALUES(project),
+            prompt_memory_id = VALUES(prompt_memory_id),
+            status = CASE
+                WHEN status = 'succeeded' THEN VALUES(status)
+                ELSE status
+            END,
+            attempt_count = CASE
+                WHEN status = 'succeeded' THEN VALUES(attempt_count)
+                ELSE attempt_count
+            END,
+            max_attempts = VALUES(max_attempts),
+            next_retry_at = CASE
+                WHEN status = 'succeeded' THEN VALUES(next_retry_at)
+                ELSE next_retry_at
+            END,
+            locked_at = CASE
+                WHEN status = 'running' THEN locked_at
+                ELSE NULL
+            END,
+            locked_by = CASE
+                WHEN status = 'running' THEN locked_by
+                ELSE NULL
+            END,
+            last_error = CASE
+                WHEN status IN ('dead', 'running', 'failed') THEN last_error
+                ELSE NULL
+            END,
+            generated_by = VALUES(generated_by),
+            metadata = VALUES(metadata)
+    </insert>
+
+    <!-- 实时任务开始处理单个 job。 -->
+    <update id="start">
+        `UPDATE prompt_run_digest_jobs
+        SET
+            status = 'running',
+            attempt_count = attempt_count + 1,
+            locked_at = #{args.now},
+            locked_by = #{args.locked_by},
+            last_error = NULL
+        WHERE id = #{args.id}
+          AND status NOT IN ('succeeded', 'dead')
+          AND attempt_count < max_attempts`
+    </update>
+
+    <!-- 兜底 worker 批量认领到期 job，同时排除已经有 active tag 的 run。 -->
+    <update id="claim_due">
+        `UPDATE prompt_run_digest_jobs
+        SET
+            status = 'running',
+            attempt_count = attempt_count + 1,
+            locked_at = #{args.now},
+            locked_by = #{args.locked_by},
+            last_error = NULL
+        WHERE id IN (
+            SELECT id FROM (
+                SELECT j.id
+                FROM prompt_run_digest_jobs j
+                LEFT JOIN prompt_run_tags t
+                  ON t.prompt_run_id = j.prompt_run_id
+                 AND t.status = 'active'
+                WHERE t.id IS NULL
+                  AND j.attempt_count < j.max_attempts
+                  AND (
+                    (j.status IN ('pending', 'failed') AND j.next_retry_at <= #{args.now})
+                    OR (j.status = 'running' AND (j.locked_at IS NULL OR j.locked_at <= #{args.stale_before}))
+                  )
+                ORDER BY j.next_retry_at ASC, j.created_at ASC
+                LIMIT #{args.limit}
+            ) due
+        )`
+    </update>
+
+    <!-- 读取当前 worker 刚认领的 job。 -->
+    <select id="query_claimed">
+        SELECT
+            id,
+            prompt_run_id,
+            project,
+            prompt_memory_id,
+            status,
+            attempt_count,
+            max_attempts,
+            DATE_FORMAT(next_retry_at, '%Y-%m-%d %H:%i:%s.%f') AS next_retry_at,
+            DATE_FORMAT(locked_at, '%Y-%m-%d %H:%i:%s.%f') AS locked_at,
+            locked_by,
+            last_error,
+            generated_by,
+            CAST(metadata AS CHAR) AS metadata,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_run_digest_jobs
+        WHERE locked_by = #{args.locked_by}
+          AND locked_at = #{args.now}
+          AND status = 'running'
+        ORDER BY next_retry_at ASC, created_at ASC
+        LIMIT #{args.limit}
+    </select>
+
+    <!-- 标记 job 成功。 -->
+    <update id="mark_succeeded">
+        UPDATE prompt_run_digest_jobs
+        SET
+            status = 'succeeded',
+            locked_at = NULL,
+            locked_by = NULL,
+            last_error = NULL
+        WHERE id = #{args.id}
+    </update>
+
+    <!-- 标记 job 失败；达到 max_attempts 后进入 dead。 -->
+    <update id="mark_failed">
+        `UPDATE prompt_run_digest_jobs
+        SET
+            status = CASE
+                WHEN attempt_count >= max_attempts THEN 'dead'
+                ELSE 'failed'
+            END,
+            next_retry_at = #{args.next_retry_at},
+            locked_at = NULL,
+            locked_by = NULL,
+            last_error = #{args.last_error}
+        WHERE id = #{args.id}`
+    </update>
+
+    <!-- 扫描已经过冷却时间、但没有任何 active tag 的 prompt_runs。 -->
+    <select id="find_prompt_runs_without_active_tags">
+        `SELECT
+            r.id,
+            r.prompt_memory_id,
+            r.source,
+            r.session_id,
+            r.project,
+            r.request_text,
+            r.response_text,
+            r.response_summary,
+            r.feedback,
+            r.outcome,
+            r.duration_seconds,
+            CAST(r.metadata AS CHAR) AS metadata,
+            CASE
+                WHEN r.memory_extracted_at IS NULL THEN NULL
+                ELSE DATE_FORMAT(r.memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f')
+            END AS memory_extracted_at,
+            DATE_FORMAT(r.created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_runs r
+        LEFT JOIN prompt_run_tags t
+          ON t.prompt_run_id = r.id
+         AND t.status = 'active'
+        LEFT JOIN prompt_run_digest_jobs j
+          ON j.prompt_run_id = r.id
+        WHERE t.id IS NULL
+          AND r.created_at <= #{args.cutoff_created_at}
+          AND (j.id IS NULL OR j.status = 'succeeded')
+        ORDER BY r.created_at ASC
+        LIMIT #{args.limit}`
+    </select>
+</mapper>

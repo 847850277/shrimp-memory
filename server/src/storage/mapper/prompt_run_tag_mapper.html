@@ -1,0 +1,117 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化 prompt_run 分类标签表。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS prompt_run_tags (
+            id VARCHAR(36) PRIMARY KEY COMMENT '标签记录主键',
+            prompt_run_id VARCHAR(36) NOT NULL COMMENT '被标记的提示词执行记录主键',
+            prompt_memory_id VARCHAR(36) NULL COMMENT '分类时归属的提示记忆主键快照',
+            project VARCHAR(128) NULL COMMENT '所属项目快照',
+            tag_type VARCHAR(64) NOT NULL COMMENT '标签类型，例如 intent、area、topic、stage、decision_state、importance',
+            tag_value VARCHAR(128) NOT NULL COMMENT '归一化标签值，例如 debugging、mcp、tagging_strategy、implementation、direction_chosen',
+            label VARCHAR(255) NULL COMMENT '面向展示的人类可读标签名',
+            source VARCHAR(32) NOT NULL COMMENT '标签来源，例如 rule、llm、human、system',
+            confidence DECIMAL(5,4) NULL COMMENT '标签置信度',
+            evidence TEXT NULL COMMENT '生成标签的依据摘要',
+            status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '标签状态，例如 active、rejected、superseded',
+            metadata JSON NOT NULL COMMENT '扩展元数据，自动标签会记录 digest 版本、生成策略和一句话摘要',
+            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
+            KEY idx_prompt_run_tags_run_type (prompt_run_id, tag_type),
+            KEY idx_prompt_run_tags_project_type_value (project, tag_type, tag_value, created_at),
+            KEY idx_prompt_run_tags_memory_type_value (prompt_memory_id, tag_type, tag_value, created_at),
+            KEY idx_prompt_run_tags_type_value_created_at (tag_type, tag_value, created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词执行记录分类标签表'
+    </update>
+
+    <!-- 按确定性主键幂等写入标签，重复分类时更新标签快照和状态。 -->
+    <insert id="upsert">
+        INSERT INTO prompt_run_tags (
+            id, prompt_run_id, prompt_memory_id, project, tag_type, tag_value, label, source,
+            confidence, evidence, status, metadata, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.prompt_run_id},
+            #{args.prompt_memory_id},
+            #{args.project},
+            #{args.tag_type},
+            #{args.tag_value},
+            #{args.label},
+            #{args.source},
+            #{args.confidence},
+            #{args.evidence},
+            #{args.status},
+            #{args.metadata},
+            #{args.created_at}
+        )
+        ON DUPLICATE KEY UPDATE
+            prompt_memory_id = VALUES(prompt_memory_id),
+            project = VALUES(project),
+            label = VALUES(label),
+            confidence = VALUES(confidence),
+            evidence = VALUES(evidence),
+            status = VALUES(status),
+            metadata = VALUES(metadata)
+    </insert>
+
+    <!-- 用户确认 prompt_memory 后，把来源 tag 回填到正式记忆。 -->
+    <update id="bind_prompt_memory">
+        UPDATE prompt_run_tags
+        SET prompt_memory_id = #{args.prompt_memory_id}
+        WHERE id = #{args.id}
+    </update>
+
+    <!-- 按 run、项目、场景、标签和值读取分类标签。 -->
+    <select id="query">
+        `SELECT
+            id,
+            prompt_run_id,
+            prompt_memory_id,
+            project,
+            tag_type,
+            tag_value,
+            label,
+            source,
+            CAST(confidence AS CHAR) AS confidence,
+            evidence,
+            status,
+            CAST(metadata AS CHAR) AS metadata,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_run_tags`
+        <where>
+            ` 1 = 1 `
+            <if test="query.prompt_run_ids.len() > 0">
+                ` AND prompt_run_id IN `
+                <foreach collection="query.prompt_run_ids" item="id" open="(" close=")" separator=",">
+                    #{id}
+                </foreach>
+            </if>
+            <if test="query.id != null && query.id != ''">
+                ` AND id = #{query.id} `
+            </if>
+            <if test="query.prompt_run_id != null && query.prompt_run_id != ''">
+                ` AND prompt_run_id = #{query.prompt_run_id} `
+            </if>
+            <if test="query.prompt_memory_id != null && query.prompt_memory_id != ''">
+                ` AND prompt_memory_id = #{query.prompt_memory_id} `
+            </if>
+            <if test="query.project != null && query.project != ''">
+                ` AND project = #{query.project} `
+            </if>
+            <if test="query.tag_type != null && query.tag_type != ''">
+                ` AND tag_type = #{query.tag_type} `
+            </if>
+            <if test="query.tag_value != null && query.tag_value != ''">
+                ` AND tag_value = #{query.tag_value} `
+            </if>
+            <if test="query.source != null && query.source != ''">
+                ` AND source = #{query.source} `
+            </if>
+            <if test="query.status != null && query.status != ''">
+                ` AND status = #{query.status} `
+            </if>
+        </where>
+        ` ORDER BY created_at DESC LIMIT #{query.limit} `
+    </select>
+</mapper>

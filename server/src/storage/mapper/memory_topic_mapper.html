@@ -1,0 +1,83 @@
+<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
+        "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
+<mapper>
+    <!-- 初始化记忆话题表。 -->
+    <update id="bootstrap">
+        CREATE TABLE IF NOT EXISTS memory_topics (
+            id VARCHAR(36) PRIMARY KEY COMMENT '话题主键（按 project + topic_key 确定性生成）',
+            project VARCHAR(128) NOT NULL COMMENT '所属项目标识',
+            topic_key VARCHAR(128) NOT NULL COMMENT '归一化话题标识',
+            title VARCHAR(255) NOT NULL COMMENT '人类可读话题名称',
+            description TEXT NULL COMMENT '话题范围说明',
+            status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '状态：active / archived',
+            metadata JSON NOT NULL COMMENT '扩展元数据',
+            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
+            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
+            UNIQUE KEY uk_memory_topics_project_key (project, topic_key),
+            KEY idx_memory_topics_project_updated (project, updated_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='记忆话题表'
+    </update>
+
+    <!-- 幂等写入或刷新话题。 -->
+    <insert id="upsert">
+        INSERT INTO memory_topics (
+            id, project, topic_key, title, description, status, metadata, created_at
+        ) VALUES (
+            #{args.id},
+            #{args.project},
+            #{args.topic_key},
+            #{args.title},
+            #{args.description},
+            #{args.status},
+            #{args.metadata},
+            #{args.created_at}
+        )
+        ON DUPLICATE KEY UPDATE
+            title = CASE
+                WHEN status = 'active' AND JSON_CONTAINS_PATH(metadata, 'one', '$.curated_title') = 0
+                    AND VALUES(title) IS NOT NULL AND VALUES(title) != '' THEN VALUES(title)
+                ELSE title
+            END,
+            description = CASE
+                WHEN status = 'active' AND JSON_CONTAINS_PATH(metadata, 'one', '$.curated_description') = 0
+                    THEN COALESCE(VALUES(description), description)
+                ELSE description
+            END
+    </insert>
+
+    <!-- 按项目或话题键查询话题。 -->
+    <select id="query">
+        `SELECT
+            id,
+            project,
+            topic_key,
+            title,
+            description,
+            status,
+            CAST(metadata AS CHAR) AS metadata,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM memory_topics`
+        <where>
+            ` 1 = 1 `
+            <if test="query.ids.len() > 0">
+                ` AND id IN `
+                <foreach collection="query.ids" item="id" open="(" close=")" separator=",">
+                    #{id}
+                </foreach>
+            </if>
+            <if test="query.id != null && query.id != ''">
+                ` AND id = #{query.id} `
+            </if>
+            <if test="query.project != null && query.project != ''">
+                ` AND project = #{query.project} `
+            </if>
+            <if test="query.topic_key != null && query.topic_key != ''">
+                ` AND topic_key = #{query.topic_key} `
+            </if>
+            <if test="query.status != null && query.status != ''">
+                ` AND status = #{query.status} `
+            </if>
+        </where>
+        ` ORDER BY updated_at DESC, created_at DESC LIMIT #{query.limit} `
+    </select>
+</mapper>
