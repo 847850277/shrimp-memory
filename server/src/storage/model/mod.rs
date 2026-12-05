@@ -21,12 +21,13 @@ pub(crate) use prompt_memory_extract_job::{
     PromptMemoryExtractJobClaimModel, PromptMemoryExtractJobCompleteModel,
     PromptMemoryExtractJobFailModel, PromptMemoryExtractJobInsertModel,
     PromptMemoryExtractJobRowModel, PromptMemoryExtractJobSkipModel,
+    PromptMemoryExtractPoolFingerprintRowModel,
 };
 pub(crate) use prompt_memory_source::{PromptMemorySourceRowModel, PromptMemorySourceUpsertModel};
 pub(crate) use prompt_run::{
     PromptRunDigestUpdateModel, PromptRunInsertModel, PromptRunMemoryBindingModel,
-    PromptRunMemoryExtractedModel, PromptRunProjectRowModel, PromptRunRowModel,
-    PromptRunUnboundPoolModel, PromptRunUnboundProjectScanModel,
+    PromptRunMemoryExtractedModel, PromptRunPoolRefRowModel, PromptRunProjectRowModel,
+    PromptRunRowModel, PromptRunUnboundPoolModel, PromptRunUnboundProjectScanModel,
 };
 pub(crate) use prompt_run_digest_job::{
     PromptRunDigestJobClaimModel, PromptRunDigestJobCompleteModel, PromptRunDigestJobFailModel,

@@ -1,5 +1,6 @@
 use anyhow::{anyhow, Result};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::domain::{MemoryTopic, PromptMemory, PromptMemorySource, PromptRun, PromptRunTag};
 
@@ -214,6 +215,16 @@ pub struct PromptRunReadQuery {
 }
 
 impl PromptRunReadQuery {
+    pub fn by_ids_oldest(ids: &[Uuid]) -> Self {
+        Self {
+            ids: ids.iter().map(Uuid::to_string).collect(),
+            id: None,
+            order: "oldest".into(),
+            limit: ids.len() as u64,
+            ..Self::by_id("")
+        }
+    }
+
     #[allow(dead_code)]
     pub fn by_id(id: impl Into<String>) -> Self {
         Self {

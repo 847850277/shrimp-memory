@@ -153,4 +153,11 @@
             last_error = #{args.last_error}
         WHERE id = #{args.id} AND status = 'running'`
     </update>
+    <!-- Only permanent outcomes; backend_disabled must remain retryable after TTL. -->
+    <select id="find_terminal_pool_fingerprints_by_project">
+        SELECT pool_fingerprint FROM prompt_memory_extract_jobs
+        WHERE project = #{project}
+          AND (status IN ('succeeded', 'dead')
+               OR (status = 'skipped' AND (result_type IS NULL OR result_type != 'backend_disabled')))
+    </select>
 </mapper>

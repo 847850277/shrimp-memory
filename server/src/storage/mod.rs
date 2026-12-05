@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -35,6 +35,22 @@ pub use query::{
 pub enum PromptRunInsertOutcome {
     Inserted,
     AlreadyExists(Box<PromptRun>),
+}
+
+/// Index-only extraction window entry; large run bodies are loaded after claiming.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PromptRunPoolRef {
+    pub id: Uuid,
+    pub created_at: DateTime<Utc>,
+}
+
+impl From<&PromptRun> for PromptRunPoolRef {
+    fn from(run: &PromptRun) -> Self {
+        Self {
+            id: run.id,
+            created_at: run.created_at,
+        }
+    }
 }
 
 #[async_trait]
@@ -76,6 +92,10 @@ pub trait TimelineWriteStore: Send + Sync {
         prompt_run_tag_ids: &[Uuid],
     ) -> Result<usize>;
     async fn upsert_prompt_memory_extract_job(&self, job: &PromptMemoryExtractJob) -> Result<()>;
+    async fn find_terminal_prompt_memory_extract_pool_fingerprints_by_project(
+        &self,
+        project: &str,
+    ) -> Result<HashSet<String>>;
     async fn claim_prompt_memory_extract_job(
         &self,
         pool_fingerprint: &str,
@@ -124,6 +144,8 @@ pub trait TimelineWriteStore: Send + Sync {
         next_retry_at: DateTime<Utc>,
     ) -> Result<()>;
     async fn get_prompt_run(&self, prompt_run_id: Uuid) -> Result<Option<PromptRun>>;
+    /// Load exactly these IDs, ordered by created_at ASC, id ASC.
+    async fn get_prompt_runs_by_ids(&self, prompt_run_ids: &[Uuid]) -> Result<Vec<PromptRun>>;
     async fn find_prompt_runs_without_active_tags(
         &self,
         cutoff_created_at: DateTime<Utc>,
@@ -142,6 +164,12 @@ pub trait TimelineWriteStore: Send + Sync {
         after: Option<(DateTime<Utc>, Uuid)>,
         limit: u64,
     ) -> Result<Vec<PromptRun>>;
+    async fn find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project(
+        &self,
+        project: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u64,
+    ) -> Result<Vec<PromptRunPoolRef>>;
     async fn find_active_prompt_memories_by_project(
         &self,
         project: &str,

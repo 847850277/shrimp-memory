@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::domain::PromptRun;
+use crate::storage::PromptRunPoolRef;
 
 use super::common::{
     format_mysql_datetime, parse_mysql_datetime_from_east8,
@@ -190,6 +191,21 @@ pub(crate) struct PromptRunRowModel {
 #[derive(Debug, Deserialize)]
 pub(crate) struct PromptRunProjectRowModel {
     project: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PromptRunPoolRefRowModel {
+    id: String,
+    created_at: String,
+}
+
+impl PromptRunPoolRefRowModel {
+    pub(crate) fn into_domain(self) -> Result<PromptRunPoolRef> {
+        Ok(PromptRunPoolRef {
+            id: Uuid::parse_str(&self.id).context("invalid prompt run pool reference id")?,
+            created_at: parse_mysql_datetime_from_east8(&self.created_at)?,
+        })
+    }
 }
 
 impl PromptRunProjectRowModel {

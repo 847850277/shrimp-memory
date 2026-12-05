@@ -89,6 +89,15 @@ pub(super) fn prompt_run(r: &Row<'_>) -> rusqlite::Result<PromptRun> {
     })
 }
 
+pub(super) fn prompt_run_pool_ref(
+    r: &Row<'_>,
+) -> rusqlite::Result<crate::storage::PromptRunPoolRef> {
+    Ok(crate::storage::PromptRunPoolRef {
+        id: uuid(r, "id")?,
+        created_at: r.get("created_at")?,
+    })
+}
+
 pub(super) fn prompt_run_tag(r: &Row<'_>) -> rusqlite::Result<PromptRunTag> {
     Ok(PromptRunTag {
         id: uuid(r, "id")?,

@@ -62,8 +62,6 @@ memory_record_prompt_run
 -> 标记 selected runs 的 memory_extracted_at
 ```
 
-新版本治理要求同一具体对象的同一属性/约定发生明确演进。模型需提供 `version_change`（具体对象、新旧事实原文引用）；服务端校验话题、已知环境、已提供的事实时间与引用出处。校验不通过时保留候选为独立知识点（同话题并列，跨话题独立创建），并在 `metadata.version_governance` 留下判定依据。这个校验不代替语义判断，也不会自动修复已有版本链；升级时需同步部署服务端与治理提示词。
-
 ## MCP 工具使用
 
 ### 1. 开始项目工作：`memory_get_current_project_context`

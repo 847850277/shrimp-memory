@@ -2,9 +2,6 @@ mod parser;
 mod prompt_builder;
 mod text;
 mod types;
-mod version_guard;
-#[cfg(test)]
-mod version_tests;
 
 // prompt_memory 抽取拆成两段主流程：
 // 1. 从 run 摘要卡片 + tags + 已有话题里生成带限定条件（环境、事实时间、验证状态）的知识点候选；
@@ -647,7 +644,7 @@ fn build_pool_extraction_from_llm_response(
 }
 
 fn build_pool_extraction_from_dedup_response(
-    mut candidate: PromptMemoryCandidate,
+    candidate: PromptMemoryCandidate,
     existing_prompt_memories: &[PromptMemory],
     decision: LlmPromptMemoryDedupResponse,
 ) -> Result<Option<PromptMemoryPoolExtraction>> {
@@ -684,52 +681,13 @@ fn build_pool_extraction_from_dedup_response(
         "new_version" | "version" | "version_update" => {
             let target_prompt_memory_id = target_id
                 .ok_or_else(|| anyhow!("prompt memory governance new_version missed target id"))?;
-            let target = existing_prompt_memories
-                .iter()
-                .find(|memory| memory.id == target_prompt_memory_id)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "prompt memory governance selected unknown new_version target_prompt_memory_id: {}",
-                        target_prompt_memory_id
-                    )
-                })?;
-            let rejection = version_guard::version_rejection_reason(
-                &candidate,
-                target,
-                decision.version_change.as_ref(),
+            ensure!(
+                existing_prompt_memories
+                    .iter()
+                    .any(|prompt_memory| prompt_memory.id == target_prompt_memory_id),
+                "prompt memory governance selected unknown new_version target_prompt_memory_id: {}",
+                target_prompt_memory_id
             );
-            let unrelated = matches!(
-                rejection,
-                Some("missing_project" | "different_project" | "different_or_unknown_topic")
-            );
-            // 沿用 metadata 保存判定依据，无需新增数据库字段。
-            candidate.metadata["version_governance"] = json!({
-                "requested_decision": "new_version",
-                "applied_decision": if unrelated { "create" } else if rejection.is_some() { "parallel" } else { "new_version" },
-                "target_prompt_memory_id": target_prompt_memory_id,
-                "version_change": decision.version_change,
-                "rejection_reason": rejection,
-                "model_reason": reason.as_deref(),
-            });
-            if let Some(rejection) = rejection {
-                warn!(
-                    prompt_memory_candidate_id = %candidate.id,
-                    %target_prompt_memory_id,
-                    rejection,
-                    "prompt memory version guard preserved candidate as independent knowledge"
-                );
-                if unrelated {
-                    return Ok(Some(PromptMemoryPoolExtraction::Create(candidate)));
-                }
-                return Ok(Some(PromptMemoryPoolExtraction::CreateParallel(
-                    PromptMemoryParallelCandidate {
-                        candidate,
-                        related_prompt_memory_id: Some(target_prompt_memory_id),
-                        reason: Some(format!("version guard: {rejection}")),
-                        confidence: decision.confidence,
-                    },
-                )));
-            }
             Ok(Some(PromptMemoryPoolExtraction::CreateVersion(
                 PromptMemoryVersionCandidate {
                     candidate,
@@ -1460,7 +1418,11 @@ mod tests {
         let (runs, tags) = tagged_pool(3);
         let project = "shrimp-memory-rs";
         let config = PromptMemoryExtractJobConfig::default();
-        let job = build_prompt_memory_extract_job(project, &runs, &config, Utc::now());
+        let refs = runs
+            .iter()
+            .map(crate::storage::PromptRunPoolRef::from)
+            .collect::<Vec<_>>();
+        let job = build_prompt_memory_extract_job(project, &refs, &config, Utc::now());
         let candidate_for = |key: Option<&str>, scope: &str, title: &str| {
             let response = json!({"selected_card_ids":[1,2,3], "topic_key":key,
                 "scope_key":format!("project/{project}/{scope}"), "topic_title":title,
@@ -1554,20 +1516,108 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn natural_versions_keep_the_series_and_reject_targets_outside_similar_memories() {
+        use crate::service::{
+            build_prompt_memory_extract_job, tests::RecordingTimelineStore, MemoryService,
+        };
+        use crate::storage::{PromptRunPoolRef, TimelineWriteStore};
+        use std::sync::Arc;
+
+        let store = Arc::new(RecordingTimelineStore::default());
+        let service = MemoryService::new(store.clone());
+        let project = "shrimp-memory-rs";
+        let mut ids = Vec::new();
+        let facts = [
+            "采用话题与知识点两层模型。",
+            "补充知识点版本链和来源追溯。",
+            "完善跨项目召回与版本上下文。",
+        ];
+        for (index, fact) in facts.iter().enumerate() {
+            let (runs, tags) = tagged_pool(3);
+            let refs = runs.iter().map(PromptRunPoolRef::from).collect::<Vec<_>>();
+            let job =
+                build_prompt_memory_extract_job(project, &refs, &Default::default(), Utc::now());
+            let extraction = extract_test_selection(&runs, &tags, json!({
+                "selected_card_ids":[1,2,3], "topic_key":"memory-model", "topic_title":"记忆模型",
+                "title":fact, "prompt":fact, "environment":"unknown"
+            })).unwrap();
+            let PromptMemoryPoolExtraction::Create(candidate) = extraction else {
+                panic!("candidate expected")
+            };
+            ids.push(candidate.id);
+            let existing = store
+                .find_active_prompt_memories_by_project(project, 300)
+                .await
+                .unwrap();
+            let extraction = if index == 0 {
+                PromptMemoryPoolExtraction::Create(candidate)
+            } else {
+                for target in [None, Some(Uuid::new_v4())] {
+                    let response = parse_prompt_memory_dedup_response(
+                        &json!({"decision":"new_version", "target_prompt_memory_id":target})
+                            .to_string(),
+                    )
+                    .unwrap();
+                    assert!(build_pool_extraction_from_dedup_response(
+                        candidate.clone(),
+                        &existing,
+                        response
+                    )
+                    .is_err());
+                }
+                // A plain model decision can evolve the topic without evidence fields
+                // or a known deployment environment, while preserving the target allowlist.
+                let response = parse_prompt_memory_dedup_response(
+                    &json!({
+                        "decision":"new_version", "target_prompt_memory_id":ids[index - 1],
+                        "reason":"同话题模型演进并补充关键细节", "confidence":0.95
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+                let extraction =
+                    build_pool_extraction_from_dedup_response(candidate, &existing, response)
+                        .unwrap()
+                        .unwrap();
+                assert!(matches!(
+                    extraction,
+                    PromptMemoryPoolExtraction::CreateVersion(_)
+                ));
+                extraction
+            };
+            service
+                .apply_prompt_memory_pool_extraction("test", project, &job, &existing, extraction)
+                .await
+                .unwrap();
+        }
+        let memories = store
+            .find_active_prompt_memories_by_project(project, 300)
+            .await
+            .unwrap();
+        assert_eq!(memories.len(), 3);
+        for (index, id) in ids.iter().enumerate() {
+            let memory = memories.iter().find(|m| m.id == *id).unwrap();
+            assert_eq!(memory.version_no, index as u32 + 1);
+            assert_eq!(memory.knowledge_series_id, Some(ids[0]));
+            assert_eq!(
+                memory.previous_version_id,
+                index.checked_sub(1).map(|i| ids[i])
+            );
+            assert_eq!(memory.prompt, facts[index]);
+        }
+    }
+
     #[test]
     fn builds_extractions_from_governance_decisions() {
         let existing_memory_id = Uuid::new_v4();
         let selected_run_id = Uuid::new_v4();
         let selected_tag_id = Uuid::new_v4();
-        let mut existing_memory = build_test_memory(
+        let existing_memory = build_test_memory(
             existing_memory_id,
             "提取频率为 30 分钟",
             "线上当前提取间隔为 30 分钟。",
         );
-        existing_memory.topic_id = Some(deterministic_memory_topic_id(
-            "shrimp-memory-rs",
-            "memory-extraction-policy",
-        ));
         let make_candidate = || PromptMemoryCandidate {
             id: Uuid::new_v4(),
             topic_key: Some("memory-extraction-policy".to_string()),
@@ -1602,7 +1652,6 @@ mod tests {
                 reject_reason: None,
                 skip_reason: None,
                 confidence: Some(0.91),
-                version_change: None,
             },
         )
         .expect("build merge");
@@ -1612,12 +1661,8 @@ mod tests {
         ));
 
         // 2. new_version
-        let mut version_candidate = make_candidate();
-        version_candidate.environment = Some("production".to_string());
-        version_candidate.prompt = "线上当前提取间隔改为 10 分钟。".to_string();
-        version_candidate.verification_status = "verified_production".to_string();
         let versioned = build_pool_extraction_from_dedup_response(
-            version_candidate,
+            make_candidate(),
             std::slice::from_ref(&existing_memory),
             LlmPromptMemoryDedupResponse {
                 decision: Some("new_version".to_string()),
@@ -1628,11 +1673,6 @@ mod tests {
                 reject_reason: None,
                 skip_reason: None,
                 confidence: Some(0.95),
-                version_change: Some(types::VersionChangeEvidence {
-                    subject: "提取间隔".to_string(),
-                    previous_fact: existing_memory.prompt.clone(),
-                    current_fact: "线上当前提取间隔改为 10 分钟。".to_string(),
-                }),
             },
         )
         .expect("build version");
@@ -1654,7 +1694,6 @@ mod tests {
                 reject_reason: None,
                 skip_reason: None,
                 confidence: Some(0.89),
-                version_change: None,
             },
         )
         .expect("build parallel");
@@ -1699,7 +1738,6 @@ mod tests {
                 reject_reason: None,
                 skip_reason: None,
                 confidence: Some(0.75),
-                version_change: None,
             },
         )
         .expect("build conflict");

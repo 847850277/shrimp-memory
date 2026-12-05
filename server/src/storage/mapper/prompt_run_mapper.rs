@@ -3,8 +3,8 @@ use anyhow::Result;
 use crate::{
     storage::model::{
         PromptRunDigestUpdateModel, PromptRunInsertModel, PromptRunMemoryBindingModel,
-        PromptRunMemoryExtractedModel, PromptRunProjectRowModel, PromptRunRowModel,
-        PromptRunUnboundPoolModel, PromptRunUnboundProjectScanModel,
+        PromptRunMemoryExtractedModel, PromptRunPoolRefRowModel, PromptRunProjectRowModel,
+        PromptRunRowModel, PromptRunUnboundPoolModel, PromptRunUnboundProjectScanModel,
     },
     storage::query::PromptRunReadQuery,
 };
@@ -16,6 +16,14 @@ pub(crate) struct PromptRunMapper;
 
 #[rbatis::html_sql("src/storage/mapper/prompt_run_mapper.html")]
 impl PromptRunMapper {
+    /// Covering-index scan with the same eligibility, cursor and ordering as full runs.
+    pub(crate) async fn find_unbound_oldest_pool_refs_by_project(
+        rb: &dyn rbatis::executor::Executor,
+        args: &PromptRunUnboundPoolModel,
+    ) -> Result<Vec<PromptRunPoolRefRowModel>, rbatis::Error> {
+        rbatis::impled!()
+    }
+
     /// 初始化 `prompt_runs` 表。
     pub(crate) async fn bootstrap(
         rb: &dyn rbatis::executor::Executor,

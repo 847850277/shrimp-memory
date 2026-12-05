@@ -11,6 +11,8 @@ use chrono::Duration as Delta;
 use serde_json::json;
 use uuid::Uuid;
 
+mod extraction_pool;
+
 fn at() -> DateTime<Utc> {
     "2025-02-10T23:59:59.987654Z".parse().unwrap()
 }

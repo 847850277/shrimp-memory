@@ -169,6 +169,185 @@ async fn identical_model_skip_is_terminal_even_after_ttl() {
 }
 
 #[tokio::test]
+async fn terminal_windows_skip_all_writes_and_only_the_claimed_window_loads_bodies() {
+    for (status, result_type) in [
+        ("skipped", Some("skip")),
+        ("skipped", None),
+        ("succeeded", None),
+        ("dead", None),
+    ] {
+        let store = Arc::new(RecordingTimelineStore::default());
+        let ids = seed_runs(&store, "project", 33);
+        let config = PromptMemoryExtractJobConfig::default();
+        let expected;
+        {
+            let mut state = store.state.lock().unwrap();
+            for run in &mut state.saved_prompt_runs {
+                run.request_text = format!("{}:{}", run.id, "原始请求".repeat(1024));
+                run.response_text = Some(format!("{}:{}", run.id, "完整响应".repeat(1024)));
+                run.metadata = json!({"id":run.id,"details":"nested".repeat(1024)});
+            }
+            let refs = state
+                .saved_prompt_runs
+                .iter()
+                .map(PromptRunPoolRef::from)
+                .collect::<Vec<_>>();
+            for start in [0, 8] {
+                let mut job = build_prompt_memory_extract_job(
+                    "project",
+                    &refs[start..start + 16],
+                    &config,
+                    Utc::now(),
+                );
+                job.status = status.into();
+                job.result_type = result_type.map(str::to_owned);
+                state.extract_jobs.push(job);
+            }
+            expected = serde_json::to_value(&state.saved_prompt_runs[16..32]).unwrap();
+            state.saved_prompt_runs.reverse();
+        }
+        let extractor = MockExtractor(|runs: &[PromptRun], _: &[PromptRunTag]| {
+            assert_eq!(serde_json::to_value(runs).unwrap(), expected);
+            Ok(Some(skip()))
+        });
+        MemoryService::new(store.clone())
+            .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+            .await
+            .unwrap();
+        let state = store.state.lock().unwrap();
+        assert_eq!(state.loaded_run_batches, [ids[16..32].to_vec()]);
+        let relevant = state
+            .store_calls
+            .iter()
+            .copied()
+            .filter(|op| {
+                matches!(
+                    *op,
+                    "find_terminal_prompt_memory_extract_pool_fingerprints_by_project"
+                        | "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project"
+                        | "find_oldest_prompt_runs_without_prompt_memory_by_project"
+                        | "upsert_prompt_memory_extract_job"
+                        | "claim_prompt_memory_extract_job"
+                        | "get_prompt_runs_by_ids"
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            relevant,
+            [
+                "find_terminal_prompt_memory_extract_pool_fingerprints_by_project",
+                "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
+                "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
+                "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
+                "upsert_prompt_memory_extract_job",
+                "claim_prompt_memory_extract_job",
+                "get_prompt_runs_by_ids",
+            ]
+        );
+        // The 33rd run is the has_more probe and never enters the claimed pool.
+        assert_eq!(state.extract_jobs[2].pool_run_ids, ids[16..32]);
+    }
+}
+
+#[tokio::test]
+async fn unsuccessful_claims_and_terminal_tail_windows_never_load_full_runs() {
+    for (count, status, result_type, expected_claims) in [
+        (16, "skipped", Some("skip"), 0),
+        (17, "skipped", None, 0),
+        (24, "dead", None, 0),
+        (25, "succeeded", None, 0),
+        (16, "pending", None, 1),
+        (16, "failed", None, 1),
+        (16, "running", None, 1),
+        (16, "skipped", Some("backend_disabled"), 1),
+    ] {
+        let store = Arc::new(RecordingTimelineStore::default());
+        seed_runs(&store, "project", count);
+        let config = PromptMemoryExtractJobConfig::default();
+        let mut windows = 0;
+        {
+            let mut state = store.state.lock().unwrap();
+            let refs = state
+                .saved_prompt_runs
+                .iter()
+                .map(PromptRunPoolRef::from)
+                .collect::<Vec<_>>();
+            for start in (0..count).step_by(8) {
+                let end = (start + 16).min(count);
+                let mut job = build_prompt_memory_extract_job(
+                    "project",
+                    &refs[start..end],
+                    &config,
+                    Utc::now(),
+                );
+                job.status = status.into();
+                job.result_type = result_type.map(str::to_owned);
+                job.next_retry_at = Utc::now() + ChronoDuration::hours(1);
+                state.extract_jobs.push(job);
+                windows += 1;
+                if end == count {
+                    break;
+                }
+            }
+        }
+        let extractor = MockExtractor(|_: &[PromptRun], _: &[PromptRunTag]| {
+            panic!("unclaimed pools must not reach the model")
+        });
+        MemoryService::new(store.clone())
+            .run_prompt_memory_extract_job_sweep(&config, &extractor, "test")
+            .await
+            .unwrap();
+        let state = store.state.lock().unwrap();
+        let calls = |name| state.store_calls.iter().filter(|op| **op == name).count();
+        assert_eq!(
+            calls("find_terminal_prompt_memory_extract_pool_fingerprints_by_project"),
+            1
+        );
+        assert_eq!(
+            calls("find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project"),
+            windows
+        );
+        assert_eq!(calls("upsert_prompt_memory_extract_job"), expected_claims);
+        assert_eq!(calls("claim_prompt_memory_extract_job"), expected_claims);
+        assert_eq!(calls("get_prompt_runs_by_ids"), 0);
+        assert_eq!(
+            calls("find_oldest_prompt_runs_without_prompt_memory_by_project"),
+            0
+        );
+        assert!(state.loaded_run_batches.is_empty());
+    }
+}
+
+#[test]
+fn lightweight_refs_preserve_existing_pool_fingerprints_and_job_boundaries() {
+    let store = RecordingTimelineStore::default();
+    let ids = seed_runs(&store, "project", 17);
+    let state = store.state.lock().unwrap();
+    let refs = state.saved_prompt_runs[..16]
+        .iter()
+        .map(PromptRunPoolRef::from)
+        .collect::<Vec<_>>();
+    let config = PromptMemoryExtractJobConfig::default();
+    let job = build_prompt_memory_extract_job("project", &refs, &config, Utc::now());
+    // Persisted v4 fingerprints must survive the switch from bodies to references.
+    let key = format!(
+        "prompt_memory_extract_pool:prompt_memory_extract_v4:project:16:3:8:{}",
+        ids[..16]
+            .iter()
+            .map(Uuid::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    assert_eq!(
+        job.pool_fingerprint,
+        Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
+    );
+    assert_eq!(job.pool_run_ids, ids[..16]);
+    assert_eq!(job.pool_start_created_at, refs[0].created_at);
+    assert_eq!(job.pool_end_created_at, refs[15].created_at);
+}
+
+#[tokio::test]
 async fn disabled_backend_resumes_the_same_pool_after_ttl() {
     let store = Arc::new(RecordingTimelineStore::default());
     seed_runs(&store, "project", 3);
@@ -415,7 +594,8 @@ async fn incremental_tick_reaches_new_work_after_a_page_of_unchanged_projects() 
         seed_runs(&store, &project, 3);
         let mut state = store.state.lock().unwrap();
         let runs = &state.saved_prompt_runs[state.saved_prompt_runs.len() - 3..];
-        let mut job = build_prompt_memory_extract_job(&project, runs, &config, Utc::now());
+        let refs = runs.iter().map(PromptRunPoolRef::from).collect::<Vec<_>>();
+        let mut job = build_prompt_memory_extract_job(&project, &refs, &config, Utc::now());
         job.status = "skipped".into();
         job.result_type = Some("skip".into());
         state.extract_jobs.push(job);

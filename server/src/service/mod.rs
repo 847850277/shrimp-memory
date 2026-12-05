@@ -31,7 +31,7 @@ use crate::{
         PromptMemoryExtractJob, PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
     },
     logging::service as service_log,
-    storage::{PromptRunInsertOutcome, TimelineWriteStore},
+    storage::{PromptRunInsertOutcome, PromptRunPoolRef, TimelineWriteStore},
 };
 
 use prompt_memory_extraction::PromptMemoryPoolExtractor;
@@ -583,7 +583,7 @@ impl MemoryService {
         let mut failed = 0_u64;
         let mut consecutive_failures = 0;
 
-        while let Some((job, runs)) = self
+        while let Some(job) = self
             .claim_next_extract_pool(config, worker_id, &projects, job_timeout)
             .await?
         {
@@ -594,9 +594,22 @@ impl MemoryService {
             let result = with_worker_timeout(
                 job_timeout,
                 &context,
-                self.process_claimed_prompt_memory_extract_job(
-                    config, extractor, worker_id, &runs, &job,
-                ),
+                async {
+                    // Only the winning claimant reads MEDIUMTEXT/metadata. Keep this
+                    // inside the job budget so read failures use bounded failure writeback.
+                    let runs = with_worker_timeout(
+                        DB_OPERATION_TIMEOUT,
+                        &format!("prompt_memory_extract get_prompt_runs_by_ids worker={worker_id} project={} job={}", job.project, job.id),
+                        self.timeline_store.get_prompt_runs_by_ids(&job.pool_run_ids),
+                    ).await?;
+                    ensure!(
+                        runs.iter().map(|run| run.id).eq(job.pool_run_ids.iter().copied()),
+                        "claimed extract pool has missing or reordered prompt runs; job={}", job.id
+                    );
+                    self.process_claimed_prompt_memory_extract_job(
+                        config, extractor, worker_id, &runs, &job,
+                    ).await
+                },
             )
             .await;
             match result {
@@ -725,7 +738,7 @@ impl MemoryService {
         worker_id: &str,
         projects: &[String],
         job_timeout: Duration,
-    ) -> Result<Option<(PromptMemoryExtractJob, Vec<PromptRun>)>> {
+    ) -> Result<Option<PromptMemoryExtractJob>> {
         with_worker_timeout(
             EXTRACT_CLAIM_TIMEOUT,
             &format!("prompt_memory_extract claim_next_extract_pool worker={worker_id}"),
@@ -740,7 +753,7 @@ impl MemoryService {
         worker_id: &str,
         projects: &[String],
         job_timeout: Duration,
-    ) -> Result<Option<(PromptMemoryExtractJob, Vec<PromptRun>)>> {
+    ) -> Result<Option<PromptMemoryExtractJob>> {
         let now = Utc::now();
         // Do not reclaim a healthy multi-step LLM job while its deadline (and
         // bounded failure writeback) still permits it to run.
@@ -752,58 +765,67 @@ impl MemoryService {
         let window_size = config.pool_size.max(config.min_selected_runs as u64) as usize;
         let step = (window_size / 2).max(1);
         for project in projects {
+            let terminal_fingerprints = with_worker_timeout(
+                DB_OPERATION_TIMEOUT,
+                &format!("prompt_memory_extract find_terminal_prompt_memory_extract_pool_fingerprints_by_project worker={worker_id} project={project}"),
+                self.timeline_store.find_terminal_prompt_memory_extract_pool_fingerprints_by_project(project),
+            ).await?;
             let mut after = None;
             loop {
                 // 多读一条判断是否已覆盖尾部；探测行不参与当前窗口的指纹或模型输入。
-                let mut runs = with_worker_timeout(
+                let mut refs = with_worker_timeout(
                     DB_OPERATION_TIMEOUT,
-                    &format!("prompt_memory_extract find_oldest_prompt_runs_without_prompt_memory_by_project worker={worker_id} project={project}"),
-                    self.timeline_store.find_oldest_prompt_runs_without_prompt_memory_by_project(
+                    &format!("prompt_memory_extract find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project worker={worker_id} project={project}"),
+                    self.timeline_store.find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project(
                         project,
                         after,
                         (window_size + 1) as u64,
                     ),
                 )
                 .await?;
-                let has_more = runs.len() > window_size;
-                runs.truncate(window_size);
-                if runs.len() < config.min_selected_runs {
+                let has_more = refs.len() > window_size;
+                refs.truncate(window_size);
+                if refs.len() < config.min_selected_runs {
                     break;
                 }
-                let job = build_prompt_memory_extract_job(project, &runs, config, now);
-                with_worker_timeout(
-                    DB_OPERATION_TIMEOUT,
-                    &format!("prompt_memory_extract upsert_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
-                    self.timeline_store.upsert_prompt_memory_extract_job(&job),
-                )
-                .await?;
-                if let Some(claimed) = with_worker_timeout(
-                    DB_OPERATION_TIMEOUT,
-                    &format!("prompt_memory_extract claim_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
-                    self.timeline_store.claim_prompt_memory_extract_job(
-                        &job.pool_fingerprint,
-                        now,
-                        stale_before,
-                        worker_id,
-                    ),
-                )
-                .await?
-                {
-                    info!(
-                        worker_id,
-                        project,
-                        prompt_memory_extract_job_id = %claimed.id,
-                        pool_fingerprint = %claimed.pool_fingerprint,
-                        prompt_run_count = runs.len(),
-                        attempt_count = claimed.attempt_count,
-                        "prompt memory extract pool job claimed"
-                    );
-                    return Ok(Some((claimed, runs)));
+                let job = build_prompt_memory_extract_job(project, &refs, config, now);
+                // Permanent outcomes need neither an upsert nor a claim round trip.
+                // Do not cache pending/failed/running/backend_disabled eligibility.
+                if !terminal_fingerprints.contains(&job.pool_fingerprint) {
+                    with_worker_timeout(
+                        DB_OPERATION_TIMEOUT,
+                        &format!("prompt_memory_extract upsert_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
+                        self.timeline_store.upsert_prompt_memory_extract_job(&job),
+                    )
+                    .await?;
+                    if let Some(claimed) = with_worker_timeout(
+                        DB_OPERATION_TIMEOUT,
+                        &format!("prompt_memory_extract claim_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
+                        self.timeline_store.claim_prompt_memory_extract_job(
+                            &job.pool_fingerprint,
+                            now,
+                            stale_before,
+                            worker_id,
+                        ),
+                    )
+                    .await?
+                    {
+                        info!(
+                            worker_id,
+                            project,
+                            prompt_memory_extract_job_id = %claimed.id,
+                            pool_fingerprint = %claimed.pool_fingerprint,
+                            prompt_run_count = refs.len(),
+                            attempt_count = claimed.attempt_count,
+                            "prompt memory extract pool job claimed"
+                        );
+                        return Ok(Some(claimed));
+                    }
                 }
                 if !has_more {
                     break;
                 }
-                let last_in_step = &runs[step - 1];
+                let last_in_step = &refs[step - 1];
                 after = Some((last_in_step.created_at, last_in_step.id));
             }
         }
@@ -1826,7 +1848,7 @@ fn next_prompt_run_digest_retry_at(attempt_count: u32) -> chrono::DateTime<Utc> 
 
 fn build_prompt_memory_extract_job(
     project: &str,
-    prompt_runs: &[PromptRun],
+    prompt_runs: &[PromptRunPoolRef],
     config: &PromptMemoryExtractJobConfig,
     now: DateTime<Utc>,
 ) -> PromptMemoryExtractJob {
@@ -1868,7 +1890,7 @@ fn build_prompt_memory_extract_job(
 
 fn prompt_memory_extract_pool_fingerprint(
     project: &str,
-    prompt_runs: &[PromptRun],
+    prompt_runs: &[PromptRunPoolRef],
     config: &PromptMemoryExtractJobConfig,
 ) -> String {
     let run_ids = prompt_runs
@@ -2260,6 +2282,8 @@ mod tests {
 
     #[derive(Default)]
     struct StoreState {
+        store_calls: Vec<&'static str>,
+        loaded_run_batches: Vec<Vec<Uuid>>,
         memory_topics: Vec<MemoryTopic>,
         extract_jobs: Vec<PromptMemoryExtractJob>,
         saved_tags: Vec<PromptRunTag>,
@@ -2501,6 +2525,30 @@ mod tests {
             Ok(())
         }
 
+        async fn find_terminal_prompt_memory_extract_pool_fingerprints_by_project(
+            &self,
+            project: &str,
+        ) -> Result<HashSet<String>> {
+            self.stall_if_requested(
+                "find_terminal_prompt_memory_extract_pool_fingerprints_by_project",
+            )
+            .await;
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .extract_jobs
+                .iter()
+                .filter(|j| {
+                    j.project == project
+                        && (matches!(j.status.as_str(), "succeeded" | "dead")
+                            || (j.status == "skipped"
+                                && j.result_type.as_deref() != Some("backend_disabled")))
+                })
+                .map(|j| j.pool_fingerprint.clone())
+                .collect())
+        }
+
         async fn claim_prompt_memory_extract_job(
             &self,
             pool_fingerprint: &str,
@@ -2701,6 +2749,51 @@ mod tests {
                 .collect();
             runs.sort_by_key(|run| (run.created_at, run.id));
             Ok(runs.into_iter().take(limit as usize).cloned().collect())
+        }
+
+        async fn find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project(
+            &self,
+            project: &str,
+            after: Option<(DateTime<Utc>, Uuid)>,
+            limit: u64,
+        ) -> Result<Vec<PromptRunPoolRef>> {
+            self.stall_if_requested(
+                "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
+            )
+            .await;
+            let state = self.state.lock().unwrap();
+            let mut refs: Vec<_> = state
+                .pending_tagged_runs()
+                .filter(|run| {
+                    run.project.as_deref() == Some(project)
+                        && after.is_none_or(|cursor| (run.created_at, run.id) > cursor)
+                })
+                .map(PromptRunPoolRef::from)
+                .collect();
+            refs.sort_by_key(|run| (run.created_at, run.id));
+            refs.truncate(limit.clamp(1, 201) as usize);
+            Ok(refs)
+        }
+
+        async fn get_prompt_runs_by_ids(&self, prompt_run_ids: &[Uuid]) -> Result<Vec<PromptRun>> {
+            self.stall_if_requested("get_prompt_runs_by_ids").await;
+            let mut state = self.state.lock().unwrap();
+            assert!(
+                state
+                    .extract_jobs
+                    .iter()
+                    .any(|job| job.status == "running" && job.pool_run_ids == prompt_run_ids),
+                "full bodies must only be loaded for a successfully claimed pool"
+            );
+            state.loaded_run_batches.push(prompt_run_ids.to_vec());
+            let mut runs: Vec<_> = state
+                .saved_prompt_runs
+                .iter()
+                .filter(|run| prompt_run_ids.contains(&run.id))
+                .cloned()
+                .collect();
+            runs.sort_by_key(|run| (run.created_at, run.id));
+            Ok(runs)
         }
 
         async fn find_active_prompt_memories_by_project(

@@ -2,7 +2,7 @@ mod console;
 mod governance;
 mod schema;
 use crate::domain::governance::{CurateMemory, MergeTopics, TopicMergeResult};
-use std::{future::Future, time::Duration};
+use std::{collections::HashSet, future::Future, time::Duration};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -45,7 +45,8 @@ use super::model::{
 };
 use super::{
     query::{MemoryTopicReadQuery, PromptMemoryReadQuery, PromptRunReadQuery, TimelineReadQuery},
-    PromptRunInsertOutcome, TimelineReadResult, TimelineReadStore, TimelineWriteStore,
+    PromptRunInsertOutcome, PromptRunPoolRef, TimelineReadResult, TimelineReadStore,
+    TimelineReadStoreExt, TimelineWriteStore,
 };
 
 /// MySQL 时间线存储实现。
@@ -788,7 +789,24 @@ impl TimelineWriteStore for MysqlStore {
         Ok(())
     }
 
-    /// 认领一条候选池归纳任务；已经 skipped/succeeded/dead 的 fingerprint 不会返回。
+    /// 只读取本项目已终态窗口的指纹；后端停用的跳过任务仍可重试。
+    async fn find_terminal_prompt_memory_extract_pool_fingerprints_by_project(
+        &self,
+        project: &str,
+    ) -> Result<HashSet<String>> {
+        Ok(
+            PromptMemoryExtractJobMapper::find_terminal_pool_fingerprints_by_project(
+                &self.rb, project,
+            )
+            .await
+            .with_context(|| format!("failed to find terminal extract pools; project={project}"))?
+            .into_iter()
+            .map(|row| row.pool_fingerprint)
+            .collect(),
+        )
+    }
+
+    /// 认领候选池；模型跳过的窗口不可重试，backend_disabled 在 TTL 后可重试。
     async fn claim_prompt_memory_extract_job(
         &self,
         pool_fingerprint: &str,
@@ -957,6 +975,15 @@ impl TimelineWriteStore for MysqlStore {
         Ok(())
     }
 
+    /// 按认领窗口的 ID 一次读取正文，保持时间与 ID 的升序。
+    async fn get_prompt_runs_by_ids(&self, prompt_run_ids: &[Uuid]) -> Result<Vec<PromptRun>> {
+        if prompt_run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fetch(PromptRunReadQuery::by_ids_oldest(prompt_run_ids))
+            .await
+    }
+
     /// 读取单条 prompt_run，供兜底 job 处理时恢复原始上下文。
     async fn get_prompt_run(&self, prompt_run_id: Uuid) -> Result<Option<PromptRun>> {
         let query = PromptRunReadQuery::by_id(prompt_run_id.to_string());
@@ -1044,6 +1071,21 @@ impl TimelineWriteStore for MysqlStore {
             .map(|row| row.into_domain())
             .collect::<Result<Vec<_>>>()?;
         Ok(prompt_runs)
+    }
+
+    async fn find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project(
+        &self,
+        project: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        limit: u64,
+    ) -> Result<Vec<PromptRunPoolRef>> {
+        let args = PromptRunUnboundPoolModel::for_project(project, after, limit);
+        PromptRunMapper::find_unbound_oldest_pool_refs_by_project(&self.rb, &args)
+            .await
+            .with_context(|| format!("failed to find oldest unextracted pool references; project={project}, limit={limit}"))?
+            .into_iter()
+            .map(|row| row.into_domain())
+            .collect()
     }
 
     /// 按项目读取 active prompt_memories，供自动归纳 worker 做去重、版本与冲突判断。
@@ -1355,6 +1397,7 @@ mod tests {
         }
     }
 
+    mod extraction_pool;
     mod governance_sql;
     mod memory_insert;
     mod schema_charset;

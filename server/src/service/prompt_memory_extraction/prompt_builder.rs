@@ -37,7 +37,6 @@ pub(super) fn build_pool_user_prompt(
         "constraints": {
             "candidate_pool_size": prompt_runs.len(),
             "select_exactly_one_theme": true,
-            "select_exactly_one_independently_updatable_fact": true,
             "min_selected_cards": min_selected_runs,
             "max_selected_cards": max_selected_runs,
             "selected_card_ids_required": true,
@@ -69,22 +68,11 @@ pub(super) fn build_dedup_user_prompt(
         "allowed_decisions": ["merge", "new_version", "parallel", "new_topic", "conflict", "reject"],
         "decision_rules": {
             "merge": "同一具体事实、同一配置值与同一环境再次确认，无新增或变化事实；只追加来源不改旧正文。",
-            "new_version": "同一话题、同一具体对象的同一属性/约定、同一已知环境的事实明确演进；必须提供 version_change 新旧原文引用。仅补充另一方面细节不构成版本。",
+            "new_version": "同一话题、同一配置项/对象、同一环境的事实明确变化或补充关键结论；生成新版本并保留旧版本正文。",
             "parallel": "仅限同一技术话题下可以同时成立的不同环境、阶段或并列子点。",
             "new_topic": "候选属于项目中的另一个独立技术话题或不同功能模块，与输入的已有知识点均不属同一话题时必须选择。",
             "conflict": "针对同一对象与环境表述矛盾，或证据不足以判断谁生效；保留双方及来源，交由召回方大模型判断。",
             "reject": "纯临时噪声或无工程留存价值。"
-        },
-        "new_version_requirements": {
-            "version_change": {
-                "subject": "新旧引用中共同出现的具体配置项/对象名称，不能仅为项目名或话题名",
-                "previous_fact": "从目标 prompt 逐字引用原来的具体事实",
-                "current_fact": "从候选 prompt 逐字引用变化后的同一事实"
-            },
-            "environment": "必须相同且已知；general 仅指明确与环境无关，unknown 不视为一致",
-            "fact_time": "候选不得是比目标更早的历史事实；不能以 created_at 代替事实演进顺序",
-            "independent_aspects": "同话题下不同属性或可独立更新的结论选 parallel；独立技术话题选 new_topic",
-            "uncertainty": "依据不足时保留并列知识点；同条件矛盾且顺序不明时选 conflict"
         },
     })
     .to_string()

@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use anyhow::Result;
 use async_trait::async_trait;
 use bigdecimal::RoundingMode;
@@ -11,8 +13,14 @@ use crate::{
         governance::{CurateMemory, MergeTopics, TopicMergeResult},
         *,
     },
-    storage::{query::*, PromptRunInsertOutcome, TimelineReadStoreExt, TimelineWriteStore},
+    storage::{
+        query::*, PromptRunInsertOutcome, PromptRunPoolRef, TimelineReadStoreExt,
+        TimelineWriteStore,
+    },
 };
+
+pub(super) const PROMPT_RUN_POOL_REFS_SQL: &str = "SELECT r.id, r.created_at FROM prompt_runs r WHERE r.project = ?1 AND r.memory_extracted_at IS NULL
+    AND EXISTS (SELECT 1 FROM prompt_run_tags t WHERE t.prompt_run_id = r.id AND t.status='active')";
 
 #[async_trait]
 impl TimelineWriteStore for SqliteStore {
@@ -291,6 +299,23 @@ impl TimelineWriteStore for SqliteStore {
         self.write(move |db| jobs::upsert_extract(db, job)).await
     }
 
+    async fn find_terminal_prompt_memory_extract_pool_fingerprints_by_project(
+        &self,
+        project: &str,
+    ) -> Result<HashSet<String>> {
+        const SQL: &str = "SELECT pool_fingerprint FROM prompt_memory_extract_jobs
+            WHERE project = ?
+              AND (status IN ('succeeded', 'dead')
+                   OR (status = 'skipped' AND (result_type IS NULL OR result_type != 'backend_disabled')))";
+        let project = project.to_owned();
+        self.run(move |db| {
+            Ok(rows(db, SQL, [project], |r| r.get::<_, String>(0))?
+                .into_iter()
+                .collect())
+        })
+        .await
+    }
+
     async fn claim_prompt_memory_extract_job(
         &self,
         fingerprint: &str,
@@ -420,6 +445,14 @@ impl TimelineWriteStore for SqliteStore {
         .await
     }
 
+    async fn get_prompt_runs_by_ids(&self, prompt_run_ids: &[Uuid]) -> Result<Vec<PromptRun>> {
+        if prompt_run_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.fetch(PromptRunReadQuery::by_ids_oldest(prompt_run_ids))
+            .await
+    }
+
     async fn get_prompt_run(&self, id: Uuid) -> Result<Option<PromptRun>> {
         self.run(move |db| {
             Ok(db
@@ -509,6 +542,34 @@ impl TimelineWriteStore for SqliteStore {
                     &format!("{SQL}{order}"),
                     params![project, count],
                     rows::prompt_run,
+                ),
+            }
+        })
+        .await
+    }
+
+    async fn find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project(
+        &self,
+        project: &str,
+        after: Option<(DateTime<Utc>, Uuid)>,
+        count: u64,
+    ) -> Result<Vec<PromptRunPoolRef>> {
+        let project = project.to_owned();
+        self.run(move |db| {
+            let order = " ORDER BY r.created_at,r.id LIMIT ?2";
+            let count = count.clamp(1, 201);
+            match after {
+                Some((at, id)) => rows(
+                    db,
+                    &format!("{PROMPT_RUN_POOL_REFS_SQL} AND (r.created_at,r.id)>(?3,?4){order}"),
+                    params![project, count, timestamp(at), id.to_string()],
+                    rows::prompt_run_pool_ref,
+                ),
+                None => rows(
+                    db,
+                    &format!("{PROMPT_RUN_POOL_REFS_SQL}{order}"),
+                    params![project, count],
+                    rows::prompt_run_pool_ref,
                 ),
             }
         })

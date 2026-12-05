@@ -1,4 +1,4 @@
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer};
 use uuid::Uuid;
 
 use crate::domain::PromptMemoryCandidate;
@@ -107,18 +107,6 @@ pub(super) struct LlmPromptMemoryDedupResponse {
     pub reject_reason: Option<String>,
     pub skip_reason: Option<String>,
     pub confidence: Option<f32>,
-    pub version_change: Option<VersionChangeEvidence>,
-}
-
-/// 新版本必须指出同一具体对象的新旧事实；原文引用供服务端校验与审计。
-#[derive(Debug, Deserialize, Serialize)]
-pub(super) struct VersionChangeEvidence {
-    #[serde(default)]
-    pub subject: String,
-    #[serde(default)]
-    pub previous_fact: String,
-    #[serde(default)]
-    pub current_fact: String,
 }
 
 #[derive(Debug, Deserialize)]

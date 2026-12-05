@@ -208,4 +208,18 @@
         </if>
         ` ORDER BY prompt_runs.created_at ASC, prompt_runs.id ASC LIMIT #{args.limit} `
     </select>
+    <!-- InnoDB secondary indexes include the id primary key, covering this scan. -->
+    <select id="find_unbound_oldest_pool_refs_by_project">
+        `SELECT id, DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_runs FORCE INDEX (idx_prompt_runs_project_extracted_created_at)
+        WHERE memory_extracted_at IS NULL
+          AND project = #{args.project}
+          AND EXISTS (SELECT 1 FROM prompt_run_tags t
+                      WHERE t.prompt_run_id = prompt_runs.id AND t.status = 'active')`
+        <if test="args.after_created_at != null">
+            ` AND (prompt_runs.created_at > #{args.after_created_at}
+                   OR (prompt_runs.created_at = #{args.after_created_at} AND prompt_runs.id > #{args.after_id})) `
+        </if>
+        ` ORDER BY prompt_runs.created_at ASC, prompt_runs.id ASC LIMIT #{args.limit} `
+    </select>
 </mapper>

@@ -7,6 +7,11 @@ use crate::domain::PromptMemoryExtractJob;
 
 use super::common::{format_mysql_datetime, parse_mysql_datetime_from_east8, parse_optional_uuid};
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct PromptMemoryExtractPoolFingerprintRowModel {
+    pub pool_fingerprint: String,
+}
+
 #[derive(Debug, Serialize)]
 pub(crate) struct PromptMemoryExtractJobInsertModel {
     id: String,

@@ -20,6 +20,7 @@ impl Drop for ActiveCall<'_> {
 
 impl RecordingTimelineStore {
     pub(super) async fn stall_if_requested(&self, operation: &'static str) {
+        self.state.lock().unwrap().store_calls.push(operation);
         let stall = self.stalls.lock().unwrap().get(operation).copied();
         if let Some(stall) = stall {
             self.stalled_calls.fetch_add(1, Ordering::SeqCst);
@@ -165,11 +166,16 @@ async fn extract_scan_and_each_claim_db_call_timeout_then_next_sweep_succeeds() 
     for (operation, seconds) in [
         ("find_prompt_run_projects_without_prompt_memory", 60),
         (
-            "find_oldest_prompt_runs_without_prompt_memory_by_project",
+            "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
+            30,
+        ),
+        (
+            "find_terminal_prompt_memory_extract_pool_fingerprints_by_project",
             30,
         ),
         ("upsert_prompt_memory_extract_job", 30),
         ("claim_prompt_memory_extract_job", 30),
+        ("get_prompt_runs_by_ids", 30),
     ] {
         let store = Arc::new(RecordingTimelineStore::default());
         let ids = seed_runs(&store, "timeout-project", 3);
@@ -207,6 +213,11 @@ async fn extract_scan_and_each_claim_db_call_timeout_then_next_sweep_succeeds() 
             "future must be dropped"
         );
         store.stalls.lock().unwrap().clear();
+        if operation == "get_prompt_runs_by_ids" {
+            let mut state = store.state.lock().unwrap();
+            assert_eq!(state.extract_jobs[0].status, "failed");
+            state.extract_jobs[0].next_retry_at = Utc::now() - ChronoDuration::seconds(1);
+        }
         service
             .run_prompt_memory_extract_job_sweep(&config, &extractor, "recovery-test")
             .await
@@ -221,7 +232,7 @@ async fn extract_scan_and_each_claim_db_call_timeout_then_next_sweep_succeeds() 
 async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
     let store = Arc::new(RecordingTimelineStore::default());
     store.stalls.lock().unwrap().insert(
-        "find_oldest_prompt_runs_without_prompt_memory_by_project",
+        "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
         StoreStall::Delay(Duration::from_secs(25)),
     );
     let service = MemoryService::new(store.clone());
@@ -240,7 +251,7 @@ async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 0);
     store.stalls.lock().unwrap().clear();
     let ids = seed_runs(&store, "recovered", 3);
-    let (_, runs) = service
+    let job = service
         .claim_next_extract_pool(
             &Default::default(),
             "claim-budget-test",
@@ -250,7 +261,8 @@ async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(runs.iter().map(|r| r.id).collect::<Vec<_>>(), ids);
+    assert_eq!(job.pool_run_ids, ids);
+    assert!(store.state.lock().unwrap().loaded_run_batches.is_empty());
 }
 
 #[tokio::test(start_paused = true)]
