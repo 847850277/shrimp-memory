@@ -34,7 +34,7 @@ fn skip() -> PromptMemoryPoolExtraction {
     })
 }
 
-fn seed_runs(store: &RecordingTimelineStore, project: &str, n: usize) -> Vec<Uuid> {
+pub(super) fn seed_runs(store: &RecordingTimelineStore, project: &str, n: usize) -> Vec<Uuid> {
     seed_messages(store, project, std::iter::repeat_n("request", n))
 }
 

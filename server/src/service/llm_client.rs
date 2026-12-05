@@ -25,6 +25,14 @@ use crate::config::{LlmDigestConfig, LlmProvider, LlmRequestLimits, PromptRunLog
 const LLM_DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 const LLM_MAX_PROVIDER_ATTEMPTS: u32 = 3;
 
+pub(super) fn build_llm_http_client(timeout_seconds: u64) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_seconds))
+        .build()
+        .context("failed to build OpenAI-compatible LLM HTTP client")
+}
+
 /// 全进程共享的 LLM provider 请求门控。
 ///
 /// digest、memory extract、dedup 和 lifecycle 必须共享同一配额；如果各自限速，

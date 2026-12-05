@@ -2,16 +2,22 @@ mod governance;
 mod llm_client;
 mod prompt_memory_extraction;
 mod prompt_run_tagging;
+mod worker_timeout;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use bigdecimal::{BigDecimal, RoundingMode};
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use serde_json::json;
 use tokio::time::MissedTickBehavior;
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
+
+use worker_timeout::{
+    llm_job_timeout, with_worker_timeout, DB_OPERATION_TIMEOUT, EXTRACT_CLAIM_TIMEOUT,
+    PROJECT_SCAN_TIMEOUT,
+};
 
 use crate::{
     config::{
@@ -366,9 +372,12 @@ impl MemoryService {
                     .process_prompt_run_digest_job(prompt_run, job, generated_by)
                     .await
             } else {
-                service
-                    .generate_and_save_prompt_run_digest(prompt_run, generated_by)
-                    .await
+                with_worker_timeout(
+                    llm_job_timeout(service.prompt_run_digest_generator.llm_timeout()),
+                    &format!("prompt_run_digest immediate task run={prompt_run_id}"),
+                    service.generate_and_save_prompt_run_digest(prompt_run, generated_by),
+                )
+                .await
             };
             if let Err(error) = result {
                 error!(
@@ -567,21 +576,29 @@ impl MemoryService {
         extractor: &dyn PromptMemoryPoolExtractor,
         worker_id: &str,
     ) -> Result<()> {
-        let mut projects = self.pending_extract_projects(config).await?;
+        let job_timeout = llm_job_timeout(extractor.llm_timeout());
+        let mut projects = self.pending_extract_projects(config, worker_id).await?;
         let mut succeeded = 0_u64;
         let mut skipped = 0_u64;
         let mut failed = 0_u64;
         let mut consecutive_failures = 0;
 
         while let Some((job, runs)) = self
-            .claim_next_extract_pool(config, worker_id, &projects)
+            .claim_next_extract_pool(config, worker_id, &projects, job_timeout)
             .await?
         {
-            let result = self
-                .process_claimed_prompt_memory_extract_job(
+            let context = format!(
+                "prompt_memory_extract process_claimed_prompt_memory_extract_job worker={worker_id} project={} job={}",
+                job.project, job.id
+            );
+            let result = with_worker_timeout(
+                job_timeout,
+                &context,
+                self.process_claimed_prompt_memory_extract_job(
                     config, extractor, worker_id, &runs, &job,
-                )
-                .await;
+                ),
+            )
+            .await;
             match result {
                 Ok(outcome) => {
                     consecutive_failures = 0;
@@ -592,14 +609,22 @@ impl MemoryService {
                 }
                 Err(error) => {
                     let error_chain = format!("{error:#}");
-                    self.timeline_store
-                        .mark_prompt_memory_extract_job_failed(
+                    error!(worker_id, project = %job.project, job_id = %job.id,
+                        error = %error_chain, "prompt memory extract pool failed");
+                    with_worker_timeout(
+                        DB_OPERATION_TIMEOUT,
+                        &format!("prompt_memory_extract mark_prompt_memory_extract_job_failed worker={worker_id} project={} job={}", job.project, job.id),
+                        self.timeline_store.mark_prompt_memory_extract_job_failed(
                             job.id,
                             &error_chain,
                             next_prompt_memory_extract_retry_at(job.attempt_count),
-                        )
-                        .await?;
-                    if !config.full_sweep {
+                        ),
+                    )
+                    .await
+                    .with_context(|| format!("failed to record extract failure; original error: {error_chain}"))?;
+                    // A deadline failure ends this sweep, including full sweeps,
+                    // so the periodic loop can recover on the next tick.
+                    if !config.full_sweep || error.is::<tokio::time::error::Elapsed>() {
                         return Err(error);
                     }
                     failed += 1;
@@ -620,7 +645,7 @@ impl MemoryService {
             }
 
             // 成功归纳只消费模型选中的来源。重新读取待处理 run，让余下记录进入下个完整窗口。
-            projects = self.pending_extract_projects(config).await?;
+            projects = self.pending_extract_projects(config, worker_id).await?;
             info!(
                 worker_id,
                 full_sweep = true,
@@ -655,6 +680,19 @@ impl MemoryService {
     async fn pending_extract_projects(
         &self,
         config: &PromptMemoryExtractJobConfig,
+        worker_id: &str,
+    ) -> Result<Vec<String>> {
+        with_worker_timeout(
+            PROJECT_SCAN_TIMEOUT,
+            &format!("prompt_memory_extract pending_extract_projects worker={worker_id}"),
+            self.pending_extract_projects_inner(config),
+        )
+        .await
+    }
+
+    async fn pending_extract_projects_inner(
+        &self,
+        config: &PromptMemoryExtractJobConfig,
     ) -> Result<Vec<String>> {
         let limit = if config.full_sweep {
             500
@@ -686,41 +724,70 @@ impl MemoryService {
         config: &PromptMemoryExtractJobConfig,
         worker_id: &str,
         projects: &[String],
+        job_timeout: Duration,
+    ) -> Result<Option<(PromptMemoryExtractJob, Vec<PromptRun>)>> {
+        with_worker_timeout(
+            EXTRACT_CLAIM_TIMEOUT,
+            &format!("prompt_memory_extract claim_next_extract_pool worker={worker_id}"),
+            self.claim_next_extract_pool_inner(config, worker_id, projects, job_timeout),
+        )
+        .await
+    }
+
+    async fn claim_next_extract_pool_inner(
+        &self,
+        config: &PromptMemoryExtractJobConfig,
+        worker_id: &str,
+        projects: &[String],
+        job_timeout: Duration,
     ) -> Result<Option<(PromptMemoryExtractJob, Vec<PromptRun>)>> {
         let now = Utc::now();
-        let stale_before = now - ChronoDuration::seconds(PROMPT_MEMORY_EXTRACT_JOB_LEASE_SECONDS);
+        // Do not reclaim a healthy multi-step LLM job while its deadline (and
+        // bounded failure writeback) still permits it to run.
+        let lease_seconds = PROMPT_MEMORY_EXTRACT_JOB_LEASE_SECONDS.max(
+            i64::try_from(job_timeout.saturating_add(DB_OPERATION_TIMEOUT).as_secs())
+                .unwrap_or(i64::MAX),
+        );
+        let stale_before = now - ChronoDuration::seconds(lease_seconds);
         let window_size = config.pool_size.max(config.min_selected_runs as u64) as usize;
         let step = (window_size / 2).max(1);
         for project in projects {
             let mut after = None;
             loop {
                 // 多读一条判断是否已覆盖尾部；探测行不参与当前窗口的指纹或模型输入。
-                let mut runs = self
-                    .timeline_store
-                    .find_oldest_prompt_runs_without_prompt_memory_by_project(
+                let mut runs = with_worker_timeout(
+                    DB_OPERATION_TIMEOUT,
+                    &format!("prompt_memory_extract find_oldest_prompt_runs_without_prompt_memory_by_project worker={worker_id} project={project}"),
+                    self.timeline_store.find_oldest_prompt_runs_without_prompt_memory_by_project(
                         project,
                         after,
                         (window_size + 1) as u64,
-                    )
-                    .await?;
+                    ),
+                )
+                .await?;
                 let has_more = runs.len() > window_size;
                 runs.truncate(window_size);
                 if runs.len() < config.min_selected_runs {
                     break;
                 }
                 let job = build_prompt_memory_extract_job(project, &runs, config, now);
-                self.timeline_store
-                    .upsert_prompt_memory_extract_job(&job)
-                    .await?;
-                if let Some(claimed) = self
-                    .timeline_store
-                    .claim_prompt_memory_extract_job(
+                with_worker_timeout(
+                    DB_OPERATION_TIMEOUT,
+                    &format!("prompt_memory_extract upsert_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
+                    self.timeline_store.upsert_prompt_memory_extract_job(&job),
+                )
+                .await?;
+                if let Some(claimed) = with_worker_timeout(
+                    DB_OPERATION_TIMEOUT,
+                    &format!("prompt_memory_extract claim_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
+                    self.timeline_store.claim_prompt_memory_extract_job(
                         &job.pool_fingerprint,
                         now,
                         stale_before,
                         worker_id,
-                    )
-                    .await?
+                    ),
+                )
+                .await?
                 {
                     info!(
                         worker_id,
@@ -1092,11 +1159,34 @@ impl MemoryService {
         prompt_run_digest_config: &PromptRunDigestConfig,
         worker_id: &str,
     ) -> Result<()> {
+        with_worker_timeout(
+            llm_job_timeout(prompt_run_digest_config.llm_timeout())
+                .saturating_add(EXTRACT_CLAIM_TIMEOUT),
+            &format!(
+                "prompt_memory_lifecycle run_prompt_memory_lifecycle_job_sweep worker={worker_id}"
+            ),
+            self.run_prompt_memory_lifecycle_job_sweep_inner(
+                config,
+                prompt_run_digest_config,
+                worker_id,
+            ),
+        )
+        .await
+    }
+
+    async fn run_prompt_memory_lifecycle_job_sweep_inner(
+        &self,
+        config: &PromptMemoryLifecycleJobConfig,
+        prompt_run_digest_config: &PromptRunDigestConfig,
+        worker_id: &str,
+    ) -> Result<()> {
         // 生命周期 worker 只治理 prompt_memories 之间的新旧关系；prompt_run_tags 作为历史证据保留 active。
-        let projects = self
-            .timeline_store
-            .find_prompt_memory_projects_with_active_memories(config.project_scan_limit)
-            .await?;
+        let projects = with_worker_timeout(
+            PROJECT_SCAN_TIMEOUT,
+            &format!("prompt_memory_lifecycle find_prompt_memory_projects_with_active_memories worker={worker_id}"),
+            self.timeline_store.find_prompt_memory_projects_with_active_memories(config.project_scan_limit),
+        )
+        .await?;
         debug!(
             worker_id,
             project_count = projects.len(),
@@ -1113,10 +1203,12 @@ impl MemoryService {
 
         let project_count = projects.len();
         for project in projects {
-            let mut prompt_memories = self
-                .timeline_store
-                .find_active_prompt_memories_by_project(&project, config.memory_scan_limit)
-                .await?;
+            let mut prompt_memories = with_worker_timeout(
+                DB_OPERATION_TIMEOUT,
+                &format!("prompt_memory_lifecycle find_active_prompt_memories_by_project worker={worker_id} project={project}"),
+                self.timeline_store.find_active_prompt_memories_by_project(&project, config.memory_scan_limit),
+            )
+            .await?;
             // 这里传完整 active 池，选择函数内部会强制“较新 memory 替代较旧 memory”的方向。
             prompt_memories.sort_by_key(|prompt_memory| prompt_memory.created_at);
             if prompt_memories.len() < 2 {
@@ -1170,12 +1262,16 @@ impl MemoryService {
                 return Ok(());
             };
 
-            self.apply_prompt_memory_lifecycle_decision(
-                decision,
-                &selection,
-                config.confidence_threshold,
-                worker_id,
-                &project,
+            with_worker_timeout(
+                DB_OPERATION_TIMEOUT,
+                &format!("prompt_memory_lifecycle apply_prompt_memory_lifecycle_decision worker={worker_id} project={project}"),
+                self.apply_prompt_memory_lifecycle_decision(
+                    decision,
+                    &selection,
+                    config.confidence_threshold,
+                    worker_id,
+                    &project,
+                ),
             )
             .await?;
             return Ok(());
@@ -1404,6 +1500,29 @@ impl MemoryService {
         config: &PromptRunDigestJobConfig,
         worker_id: &str,
     ) -> Result<()> {
+        with_worker_timeout(
+            self.prompt_run_digest_sweep_timeout(config),
+            &format!("prompt_run_digest run_prompt_run_digest_job_sweep worker={worker_id}"),
+            self.run_prompt_run_digest_job_sweep_inner(config, worker_id),
+        )
+        .await
+    }
+
+    fn prompt_run_digest_sweep_timeout(&self, config: &PromptRunDigestJobConfig) -> Duration {
+        // Jobs run sequentially. Budget each job's LLM work plus upsert, load,
+        // and failure writeback so a healthy batch is not cut short.
+        llm_job_timeout(self.prompt_run_digest_generator.llm_timeout())
+            .saturating_add(DB_OPERATION_TIMEOUT.saturating_mul(3))
+            .saturating_mul(config.batch_size.clamp(1, 200) as u32)
+            .saturating_add(PROJECT_SCAN_TIMEOUT)
+            .saturating_add(DB_OPERATION_TIMEOUT)
+    }
+
+    async fn run_prompt_run_digest_job_sweep_inner(
+        &self,
+        config: &PromptRunDigestJobConfig,
+        worker_id: &str,
+    ) -> Result<()> {
         let now = Utc::now();
         let cutoff_created_at =
             now - ChronoDuration::seconds(i64::try_from(config.grace_seconds).unwrap_or(i64::MAX));
@@ -1411,10 +1530,13 @@ impl MemoryService {
             now - ChronoDuration::seconds(i64::try_from(config.lease_seconds).unwrap_or(i64::MAX));
         let batch_size = config.batch_size.clamp(1, 200);
 
-        let missing_prompt_runs = self
-            .timeline_store
-            .find_prompt_runs_without_active_tags(cutoff_created_at, batch_size)
-            .await?;
+        let missing_prompt_runs = with_worker_timeout(
+            PROJECT_SCAN_TIMEOUT,
+            &format!("prompt_run_digest find_prompt_runs_without_active_tags worker={worker_id}"),
+            self.timeline_store
+                .find_prompt_runs_without_active_tags(cutoff_created_at, batch_size),
+        )
+        .await?;
         for prompt_run in &missing_prompt_runs {
             let job = build_prompt_run_digest_job(
                 prompt_run,
@@ -1422,9 +1544,15 @@ impl MemoryService {
                 config.max_attempts.max(1),
                 now,
             );
-            self.timeline_store
-                .upsert_prompt_run_digest_job(&job)
-                .await?;
+            with_worker_timeout(
+                DB_OPERATION_TIMEOUT,
+                &format!(
+                    "prompt_run_digest upsert_prompt_run_digest_job worker={worker_id} job={}",
+                    job.id
+                ),
+                self.timeline_store.upsert_prompt_run_digest_job(&job),
+            )
+            .await?;
         }
         if !missing_prompt_runs.is_empty() {
             info!(
@@ -1434,10 +1562,17 @@ impl MemoryService {
             );
         }
 
-        let jobs = self
-            .timeline_store
-            .claim_prompt_run_digest_jobs(batch_size, now, stale_before, worker_id)
-            .await?;
+        let jobs = with_worker_timeout(
+            DB_OPERATION_TIMEOUT,
+            &format!("prompt_run_digest claim_prompt_run_digest_jobs worker={worker_id}"),
+            self.timeline_store.claim_prompt_run_digest_jobs(
+                batch_size,
+                now,
+                stale_before,
+                worker_id,
+            ),
+        )
+        .await?;
         if jobs.is_empty() {
             debug!(
                 worker_id,
@@ -1453,21 +1588,29 @@ impl MemoryService {
         );
 
         for job in jobs {
-            let prompt_run = match self
-                .timeline_store
-                .get_prompt_run(job.prompt_run_id)
-                .await?
+            let prompt_run = match with_worker_timeout(
+                DB_OPERATION_TIMEOUT,
+                &format!(
+                    "prompt_run_digest get_prompt_run worker={worker_id} job={} run={}",
+                    job.id, job.prompt_run_id
+                ),
+                self.timeline_store.get_prompt_run(job.prompt_run_id),
+            )
+            .await?
             {
                 Some(prompt_run) => prompt_run,
                 None => {
                     let next_retry_at = next_prompt_run_digest_retry_at(job.attempt_count);
-                    self.timeline_store
-                        .mark_prompt_run_digest_job_failed(
+                    with_worker_timeout(
+                        DB_OPERATION_TIMEOUT,
+                        &format!("prompt_run_digest mark_prompt_run_digest_job_failed worker={worker_id} job={}", job.id),
+                        self.timeline_store.mark_prompt_run_digest_job_failed(
                             job.id,
                             "prompt_run not found for digest job",
                             next_retry_at,
-                        )
-                        .await?;
+                        ),
+                    )
+                    .await?;
                     continue;
                 }
             };
@@ -1481,6 +1624,9 @@ impl MemoryService {
                     error = %error,
                     "claimed prompt run digest job failed"
                 );
+                if error.is::<tokio::time::error::Elapsed>() {
+                    return Err(error);
+                }
             }
         }
 
@@ -1494,9 +1640,16 @@ impl MemoryService {
         generated_by: &str,
     ) -> Result<Vec<PromptRunTag>> {
         let worker_id = format!("digest-immediate-{}", Uuid::new_v4());
-        self.timeline_store
-            .start_prompt_run_digest_job(job.id, Utc::now(), &worker_id)
-            .await?;
+        with_worker_timeout(
+            DB_OPERATION_TIMEOUT,
+            &format!(
+                "prompt_run_digest start_prompt_run_digest_job worker={worker_id} job={}",
+                job.id
+            ),
+            self.timeline_store
+                .start_prompt_run_digest_job(job.id, Utc::now(), &worker_id),
+        )
+        .await?;
         self.process_claimed_prompt_run_digest_job(prompt_run, job, generated_by)
             .await
     }
@@ -1507,23 +1660,45 @@ impl MemoryService {
         job: PromptRunDigestJob,
         generated_by: &str,
     ) -> Result<Vec<PromptRunTag>> {
-        match self
-            .generate_and_save_prompt_run_digest(prompt_run, generated_by)
-            .await
-        {
-            Ok(tags) => {
+        match with_worker_timeout(
+            llm_job_timeout(self.prompt_run_digest_generator.llm_timeout()),
+            &format!(
+                "prompt_run_digest process_claimed_prompt_run_digest_job job={} run={}",
+                job.id, job.prompt_run_id
+            ),
+            async {
+                let tags = self
+                    .generate_and_save_prompt_run_digest(prompt_run, generated_by)
+                    .await?;
                 self.timeline_store
                     .mark_prompt_run_digest_job_succeeded(job.id)
                     .await?;
                 Ok(tags)
-            }
+            },
+        )
+        .await
+        {
+            Ok(tags) => Ok(tags),
             Err(error) => {
                 let next_retry_at = next_prompt_run_digest_retry_at(job.attempt_count.max(1));
                 // 保存完整 anyhow 错误链，确保数据库里能直接区分 429、410、网关和解析错误。
                 let error_text = format!("{error:#}");
-                self.timeline_store
-                    .mark_prompt_run_digest_job_failed(job.id, &error_text, next_retry_at)
-                    .await?;
+                with_worker_timeout(
+                    DB_OPERATION_TIMEOUT,
+                    &format!(
+                        "prompt_run_digest mark_prompt_run_digest_job_failed job={} run={}",
+                        job.id, job.prompt_run_id
+                    ),
+                    self.timeline_store.mark_prompt_run_digest_job_failed(
+                        job.id,
+                        &error_text,
+                        next_retry_at,
+                    ),
+                )
+                .await
+                .with_context(|| {
+                    format!("failed to record digest failure; original error: {error_text}")
+                })?;
                 Err(error)
             }
         }
@@ -2059,6 +2234,7 @@ mod tests {
     mod global_recall;
     mod governance;
     mod sqlite;
+    mod worker_timeouts;
 
     use std::{
         sync::{Arc, Mutex},
@@ -2099,6 +2275,7 @@ mod tests {
         prompt_run_digest_job_failures: usize,
         prompt_run_digest_updates: usize,
         prompt_memory_lifecycle_updates: usize,
+        lifecycle_projects: Vec<String>,
         last_lifecycle_status: Option<String>,
         last_lifecycle_superseded_by: Option<Uuid>,
         prompt_run_tags: usize,
@@ -2124,6 +2301,8 @@ mod tests {
     #[derive(Default)]
     pub(super) struct RecordingTimelineStore {
         state: Mutex<StoreState>,
+        stalls: Mutex<std::collections::HashMap<&'static str, worker_timeouts::StoreStall>>,
+        stalled_calls: std::sync::atomic::AtomicUsize,
     }
 
     #[async_trait::async_trait]
@@ -2254,6 +2433,7 @@ mod tests {
         }
 
         async fn update_prompt_run_digest(&self, _prompt_run: &PromptRun) -> Result<()> {
+            self.stall_if_requested("update_prompt_run_digest").await;
             self.state.lock().unwrap().prompt_run_digest_updates += 1;
             Ok(())
         }
@@ -2312,6 +2492,8 @@ mod tests {
             &self,
             job: &PromptMemoryExtractJob,
         ) -> Result<()> {
+            self.stall_if_requested("upsert_prompt_memory_extract_job")
+                .await;
             let mut state = self.state.lock().unwrap();
             if !state.extract_jobs.iter().any(|j| j.id == job.id) {
                 state.extract_jobs.push(job.clone());
@@ -2326,6 +2508,8 @@ mod tests {
             _stale_before: DateTime<Utc>,
             _locked_by: &str,
         ) -> Result<Option<PromptMemoryExtractJob>> {
+            self.stall_if_requested("claim_prompt_memory_extract_job")
+                .await;
             let mut state = self.state.lock().unwrap();
             let job = state.extract_jobs.iter_mut().find(|j| {
                 j.pool_fingerprint == pool_fingerprint
@@ -2388,6 +2572,8 @@ mod tests {
             error: &str,
             next_retry_at: DateTime<Utc>,
         ) -> Result<()> {
+            self.stall_if_requested("mark_prompt_memory_extract_job_failed")
+                .await;
             let mut state = self.state.lock().unwrap();
             let job = state
                 .extract_jobs
@@ -2422,6 +2608,8 @@ mod tests {
             _stale_before: chrono::DateTime<Utc>,
             _locked_by: &str,
         ) -> Result<Vec<PromptRunDigestJob>> {
+            self.stall_if_requested("claim_prompt_run_digest_jobs")
+                .await;
             Ok(Vec::new())
         }
 
@@ -2436,11 +2624,14 @@ mod tests {
             _error: &str,
             _next_retry_at: chrono::DateTime<Utc>,
         ) -> Result<()> {
+            self.stall_if_requested("mark_prompt_run_digest_job_failed")
+                .await;
             self.state.lock().unwrap().prompt_run_digest_job_failures += 1;
             Ok(())
         }
 
         async fn get_prompt_run(&self, prompt_run_id: Uuid) -> Result<Option<PromptRun>> {
+            self.stall_if_requested("get_prompt_run").await;
             Ok(self
                 .state
                 .lock()
@@ -2456,6 +2647,8 @@ mod tests {
             _cutoff_created_at: chrono::DateTime<Utc>,
             _limit: u64,
         ) -> Result<Vec<PromptRun>> {
+            self.stall_if_requested("find_prompt_runs_without_active_tags")
+                .await;
             Ok(Vec::new())
         }
 
@@ -2466,6 +2659,8 @@ mod tests {
             limit: u64,
             offset: u64,
         ) -> Result<Vec<String>> {
+            self.stall_if_requested("find_prompt_run_projects_without_prompt_memory")
+                .await;
             let mut state = self.state.lock().unwrap();
             state.last_extract_project_scan =
                 Some((min_selected_runs, project_filter.map(str::to_string), limit));
@@ -2494,6 +2689,8 @@ mod tests {
             after: Option<(DateTime<Utc>, Uuid)>,
             limit: u64,
         ) -> Result<Vec<PromptRun>> {
+            self.stall_if_requested("find_oldest_prompt_runs_without_prompt_memory_by_project")
+                .await;
             let state = self.state.lock().unwrap();
             let mut runs: Vec<_> = state
                 .pending_tagged_runs()
@@ -2511,6 +2708,8 @@ mod tests {
             _project: &str,
             _limit: u64,
         ) -> Result<Vec<PromptMemory>> {
+            self.stall_if_requested("find_active_prompt_memories_by_project")
+                .await;
             Ok(self.state.lock().unwrap().saved_prompt_memories.clone())
         }
 
@@ -2518,7 +2717,9 @@ mod tests {
             &self,
             _limit: u64,
         ) -> Result<Vec<String>> {
-            Ok(Vec::new())
+            self.stall_if_requested("find_prompt_memory_projects_with_active_memories")
+                .await;
+            Ok(self.state.lock().unwrap().lifecycle_projects.clone())
         }
 
         async fn find_active_prompt_run_tags_for_runs(
@@ -2526,6 +2727,8 @@ mod tests {
             prompt_run_ids: &[Uuid],
             _limit_per_run: u64,
         ) -> Result<Vec<PromptRunTag>> {
+            self.stall_if_requested("find_active_prompt_run_tags_for_runs")
+                .await;
             Ok(self
                 .state
                 .lock()

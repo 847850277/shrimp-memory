@@ -191,7 +191,7 @@ pub async fn build_timeline_stores(config: &StorageConfig) -> Result<TimelineSto
             })
         }
         StorageConfig::Mysql(mysql) => {
-            let store = Arc::new(MysqlStore::connect(mysql)?);
+            let store = Arc::new(MysqlStore::connect(mysql).await?);
             let reader: Arc<dyn TimelineReadStore> = store.clone();
             let writer: Arc<dyn TimelineWriteStore> = store;
             Ok(TimelineStores { reader, writer })

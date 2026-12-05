@@ -15,8 +15,9 @@ use crate::{
 };
 
 use super::llm_client::{
-    is_non_retryable_llm_error, is_rate_limited_llm_error, llm_provider_attempts,
-    llm_provider_retry_delay, send_llm_request, ChatCompletionRequest, ChatMessage,
+    build_llm_http_client, is_non_retryable_llm_error, is_rate_limited_llm_error,
+    llm_provider_attempts, llm_provider_retry_delay, send_llm_request, ChatCompletionRequest,
+    ChatMessage,
 };
 
 const PROMPT_RUN_DIGEST_PROMPT_PATH: &str = "prompts/prompt_run_digest.md";
@@ -30,6 +31,10 @@ const DIGEST_TOOL_CALL_FIELD_MAX_CHARS: usize = 120;
 /// 生产环境可以接 OpenAI-compatible LLM；测试或本地开发可以替换成 fake/noop。
 #[async_trait]
 pub(crate) trait PromptRunDigestGenerator: Send + Sync {
+    fn llm_timeout(&self) -> Duration {
+        Duration::ZERO
+    }
+
     async fn generate(&self, prompt_run: &PromptRun, generated_by: &str)
         -> Result<PromptRunDigest>;
 }
@@ -240,10 +245,7 @@ struct LlmPromptRunDigestGenerator {
 
 impl LlmPromptRunDigestGenerator {
     fn new(config: LlmDigestConfig) -> Result<Self> {
-        let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(config.timeout_seconds))
-            .build()
-            .context("failed to build OpenAI-compatible LLM HTTP client")?;
+        let client = build_llm_http_client(config.timeout_seconds)?;
         let system_prompt = load_digest_system_prompt(PROMPT_RUN_DIGEST_PROMPT_PATH)?;
         info!(
             prompt_path = %PROMPT_RUN_DIGEST_PROMPT_PATH,
@@ -262,6 +264,10 @@ impl LlmPromptRunDigestGenerator {
 
 #[async_trait]
 impl PromptRunDigestGenerator for LlmPromptRunDigestGenerator {
+    fn llm_timeout(&self) -> Duration {
+        Duration::from_secs(self.config.timeout_seconds)
+    }
+
     async fn generate(
         &self,
         prompt_run: &PromptRun,

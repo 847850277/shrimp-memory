@@ -15,7 +15,7 @@ use rbdc_mysql::{options::MySqlConnectOptions, MysqlDriver};
 use rbs::Value;
 use schema::SchemaBootstrap;
 use serde::Deserialize;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::{
@@ -57,9 +57,15 @@ pub struct MysqlStore {
     options: MySqlConnectOptions,
 }
 
+const MYSQL_MAX_OPEN_CONNS: u64 = 8;
+const MYSQL_MAX_IDLE_CONNS: u64 = 4;
+// Retire old sessions on checkout before reusing connections past wait_timeout=300s.
+const MYSQL_CONN_MAX_LIFETIME: Duration = Duration::from_secs(180);
+const MYSQL_POOL_TIMEOUT: Duration = Duration::from_secs(15);
+
 impl MysqlStore {
-    /// 建立 MySQL 连接并初始化 rbatis 驱动。
-    pub fn connect(config: &MysqlConfig) -> Result<Self> {
+    /// 初始化驱动和连接池；实际连接在首次获取时建立。
+    pub async fn connect(config: &MysqlConfig) -> Result<Self> {
         let rb = RBatis::new();
         let options = config
             .url
@@ -69,8 +75,31 @@ impl MysqlStore {
             .collation("utf8mb4_unicode_ci");
         rb.init_option::<_, _, DefaultPool>(MysqlDriver {}, options.clone())
             .context("failed to initialize MySQL pool")?;
+        let store = Self { rb, options };
+        // Configure before exposing the store: fast_pool only timestamps new
+        // connections when a lifetime policy is already enabled.
+        store.configure_pool().await?;
         storage_log::mysql_connected();
-        Ok(Self { rb, options })
+        Ok(store)
+    }
+
+    async fn configure_pool(&self) -> Result<()> {
+        let pool = self.rb.get_pool()?;
+        pool.set_max_open_conns(MYSQL_MAX_OPEN_CONNS).await;
+        pool.set_max_idle_conns(MYSQL_MAX_IDLE_CONNS).await;
+        pool.set_conn_max_lifetime(Some(MYSQL_CONN_MAX_LIFETIME))
+            .await;
+        pool.set_timeout(Some(MYSQL_POOL_TIMEOUT)).await;
+        // rbdc-mysql 4.9.2 exposes no TCP connect/read/write timeout options.
+        // Pool acquisition is bounded here; worker deadlines also bound SQL I/O.
+        info!(
+            max_open = MYSQL_MAX_OPEN_CONNS,
+            max_idle = MYSQL_MAX_IDLE_CONNS,
+            conn_max_lifetime_seconds = MYSQL_CONN_MAX_LIFETIME.as_secs(),
+            pool_timeout_seconds = MYSQL_POOL_TIMEOUT.as_secs(),
+            "MySQL connection pool configured"
+        );
+        Ok(())
     }
 }
 
@@ -1329,6 +1358,40 @@ mod tests {
     mod governance_sql;
     mod memory_insert;
     mod schema_charset;
+
+    #[tokio::test]
+    async fn pool_limits_are_applied_before_any_connection_is_opened() {
+        let config = MysqlConfig {
+            url: "mysql://test:test@127.0.0.1:1/test".into(),
+        };
+        // Initialization is lazy. Neither this test nor configure_pool acquires
+        // a connection or runs bootstrap SQL.
+        let store = MysqlStore::connect(&config).await.unwrap();
+        let state = store.rb.get_pool().unwrap().state().await;
+        assert_eq!(state["max_open"].as_u64(), Some(8));
+        assert_eq!(state["connections"].as_u64(), Some(0));
+
+        // Keep a typed clone to inspect the actual fast_pool settings, including
+        // setters that would silently do nothing if their futures weren't awaited.
+        let pool = DefaultPool::new_url(MysqlDriver {}, &config.url).unwrap();
+        let rb = RBatis::new();
+        rb.init_pool(pool.clone()).unwrap();
+        let store = MysqlStore {
+            rb,
+            options: config.url.parse().unwrap(),
+        };
+        store.configure_pool().await.unwrap();
+        assert_eq!(pool.inner.get_max_open(), 8);
+        assert_eq!(pool.inner.get_max_idle_conns(), 4);
+        assert!(pool.inner.get_max_idle_conns() <= pool.inner.get_max_open());
+        assert_eq!(pool.inner.get_timeout_wait(), Some(Duration::from_secs(15)));
+        assert_eq!(
+            format!("{:?}", pool.inner.manager.mode.get_mode()),
+            "MaxLifetime(180s)"
+        );
+        assert!(MYSQL_CONN_MAX_LIFETIME < Duration::from_secs(300));
+        assert_eq!(pool.inner.state().connections, 0);
+    }
 
     #[tokio::test]
     async fn application_managed_run_memory_links_have_lookup_and_deduplication_indexes() {

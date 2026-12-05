@@ -31,8 +31,9 @@ use crate::{
 };
 
 use super::llm_client::{
-    is_non_retryable_llm_error, is_rate_limited_llm_error, llm_provider_attempts,
-    llm_provider_retry_delay, send_llm_request, ChatCompletionRequest, ChatMessage,
+    build_llm_http_client, is_non_retryable_llm_error, is_rate_limited_llm_error,
+    llm_provider_attempts, llm_provider_retry_delay, send_llm_request, ChatCompletionRequest,
+    ChatMessage,
 };
 #[cfg(test)]
 use crate::config::{LlmProvider, PromptRunLogMode};
@@ -67,6 +68,10 @@ const PROMPT_MEMORY_LIFECYCLE_MAX_TOKENS: u32 = 4_096;
 pub(super) trait PromptMemoryPoolExtractor: Sync {
     fn is_enabled(&self) -> bool;
 
+    fn llm_timeout(&self) -> Duration {
+        Duration::ZERO
+    }
+
     async fn extract(
         &self,
         job_config: &PromptMemoryExtractJobConfig,
@@ -81,6 +86,10 @@ pub(super) trait PromptMemoryPoolExtractor: Sync {
 impl PromptMemoryPoolExtractor for PromptRunDigestConfig {
     fn is_enabled(&self) -> bool {
         PromptRunDigestConfig::is_enabled(self)
+    }
+
+    fn llm_timeout(&self) -> Duration {
+        Duration::from_secs(self.llm_config().map_or(0, |config| config.timeout_seconds))
     }
 
     async fn extract(
@@ -185,12 +194,9 @@ async fn extract_pool_with_llm(
         ],
         max_tokens,
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(config.timeout_seconds))
-        .build()
-        .context(
-            "failed to build OpenAI-compatible LLM client for prompt memory pool extraction",
-        )?;
+    let client = build_llm_http_client(config.timeout_seconds).context(
+        "failed to build OpenAI-compatible LLM client for prompt memory pool extraction",
+    )?;
     let url = config.chat_completions_url()?;
     let mut last_error = None;
     let max_attempts = llm_provider_attempts(job_config.max_attempts);
@@ -423,12 +429,9 @@ async fn evaluate_lifecycle_with_llm(
         ],
         max_tokens,
     );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(config.timeout_seconds))
-        .build()
-        .context(
-            "failed to build OpenAI-compatible LLM client for prompt memory lifecycle evaluation",
-        )?;
+    let client = build_llm_http_client(config.timeout_seconds).context(
+        "failed to build OpenAI-compatible LLM client for prompt memory lifecycle evaluation",
+    )?;
     let url = config.chat_completions_url()?;
     let mut last_error = None;
     let max_attempts = llm_provider_attempts(max_attempts);
