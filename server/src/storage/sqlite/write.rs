@@ -68,6 +68,7 @@ impl TimelineWriteStore for SqliteStore {
         .await
     }
 
+    #[cfg(test)]
     async fn find_memory_topics_by_project(
         &self,
         project: &str,
@@ -82,6 +83,18 @@ impl TimelineWriteStore for SqliteStore {
             limit: count.clamp(1, 300),
         })
         .await
+    }
+
+    async fn find_memory_topics_for_extraction(&self, project: &str) -> Result<Vec<MemoryTopic>> {
+        self.fetch(MemoryTopicReadQuery::for_project_extraction(project))
+            .await
+    }
+
+    async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>> {
+        Ok(self
+            .fetch(PromptMemoryReadQuery::by_id(id.to_string()))
+            .await?
+            .pop())
     }
 
     async fn insert_prompt_memory(&self, memory: &PromptMemory) -> Result<Option<Uuid>> {

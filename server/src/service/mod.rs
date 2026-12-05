@@ -1,10 +1,16 @@
+mod extraction_sweep;
 mod governance;
 mod llm_client;
 mod prompt_memory_extraction;
 mod prompt_run_tagging;
+mod topic_identity;
 mod worker_timeout;
 
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::{ensure, Context, Result};
 use bigdecimal::{BigDecimal, RoundingMode};
@@ -55,7 +61,7 @@ const PROMPT_MEMORY_EXTRACT_JOB_LEASE_SECONDS: i64 = 900;
 const FULL_SWEEP_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
 enum ExtractPoolOutcome {
-    Succeeded,
+    Succeeded(Vec<Uuid>),
     Skipped,
 }
 
@@ -251,8 +257,15 @@ impl MemoryService {
         candidate: &PromptMemoryCandidate,
         inherited_topic_id: Option<Uuid>,
     ) -> Result<Uuid> {
+        ensure!(
+            candidate.project.as_deref().map(str::trim) == Some(project.trim()),
+            "candidate project does not match extraction project"
+        );
         if let Some(topic_id) = inherited_topic_id {
-            return Ok(topic_id);
+            let topics = self.extraction_topics_by_id(project).await?;
+            return topic_identity::canonical_topic(project, topic_id, &topics)
+                .map(|topic| topic.id)
+                .context("inherited topic is missing or has an invalid merge redirect");
         }
         let topic_key = candidate.normalized_topic_key();
         let topic_title = candidate
@@ -266,7 +279,7 @@ impl MemoryService {
         let topic = MemoryTopic {
             id: topic_id,
             project: project.to_string(),
-            topic_key,
+            topic_key: topic_key.clone(),
             title: topic_title,
             description: candidate.topic_description.clone(),
             status: "active".to_string(),
@@ -274,7 +287,27 @@ impl MemoryService {
             created_at: candidate.created_at,
         };
         self.timeline_store.upsert_memory_topic(&topic).await?;
-        Ok(topic_id)
+        // A concurrent insert or an imported topic may own this key with another UUID.
+        // Read back the winning row and follow any merge completed during the upsert.
+        let topics = self.extraction_topics_by_id(project).await?;
+        let saved = topic_identity::topic_for_key(project, &topic_key, &topics)
+            .and_then(|topic| topic_identity::canonical_topic(project, topic.id, &topics))
+            .context("upserted topic is missing or has an invalid merge redirect")?;
+        ensure!(
+            topic_key != "general" || saved.topic_key == "general",
+            "general cannot inherit an explicit merged topic"
+        );
+        Ok(saved.id)
+    }
+
+    async fn extraction_topics_by_id(&self, project: &str) -> Result<HashMap<Uuid, MemoryTopic>> {
+        Ok(self
+            .timeline_store
+            .find_memory_topics_for_extraction(project)
+            .await?
+            .into_iter()
+            .map(|topic| (topic.id, topic))
+            .collect())
     }
 
     pub async fn save_prompt_run(&self, mut prompt_run: PromptRun) -> Result<PromptRun> {
@@ -577,14 +610,15 @@ impl MemoryService {
         worker_id: &str,
     ) -> Result<()> {
         let job_timeout = llm_job_timeout(extractor.llm_timeout());
-        let mut projects = self.pending_extract_projects(config, worker_id).await?;
+        let projects = self.pending_extract_projects(config, worker_id).await?;
+        let mut sweep = extraction_sweep::ExtractSweep::new(projects);
         let mut succeeded = 0_u64;
         let mut skipped = 0_u64;
         let mut failed = 0_u64;
         let mut consecutive_failures = 0;
 
         while let Some(job) = self
-            .claim_next_extract_pool(config, worker_id, &projects, job_timeout)
+            .claim_next_extract_pool(config, worker_id, &mut sweep, job_timeout)
             .await?
         {
             let context = format!(
@@ -616,8 +650,14 @@ impl MemoryService {
                 Ok(outcome) => {
                     consecutive_failures = 0;
                     match outcome {
-                        ExtractPoolOutcome::Succeeded => succeeded += 1,
-                        ExtractPoolOutcome::Skipped => skipped += 1,
+                        ExtractPoolOutcome::Succeeded(consumed) => {
+                            sweep.complete(&job, &consumed, true);
+                            succeeded += 1;
+                        }
+                        ExtractPoolOutcome::Skipped => {
+                            sweep.complete(&job, &[], extractor.is_enabled());
+                            skipped += 1;
+                        }
                     }
                 }
                 Err(error) => {
@@ -657,14 +697,12 @@ impl MemoryService {
                 return Ok(());
             }
 
-            // 成功归纳只消费模型选中的来源。重新读取待处理 run，让余下记录进入下个完整窗口。
-            projects = self.pending_extract_projects(config, worker_id).await?;
             info!(
                 worker_id,
                 full_sweep = true,
                 project = %job.project,
                 processed_pools = succeeded + skipped + failed,
-                remaining_projects = projects.len(),
+                remaining_projects = sweep.remaining_projects(),
                 "prompt memory full sweep progress"
             );
             if consecutive_failures >= FULL_SWEEP_MAX_CONSECUTIVE_FAILURES {
@@ -682,7 +720,7 @@ impl MemoryService {
                 succeeded,
                 skipped,
                 failed,
-                remaining_projects = projects.len(),
+                remaining_projects = sweep.remaining_projects(),
                 converged = consecutive_failures < FULL_SWEEP_MAX_CONSECUTIVE_FAILURES,
                 "prompt memory full sweep finished"
             );
@@ -736,13 +774,13 @@ impl MemoryService {
         &self,
         config: &PromptMemoryExtractJobConfig,
         worker_id: &str,
-        projects: &[String],
+        sweep: &mut extraction_sweep::ExtractSweep,
         job_timeout: Duration,
     ) -> Result<Option<PromptMemoryExtractJob>> {
         with_worker_timeout(
             EXTRACT_CLAIM_TIMEOUT,
             &format!("prompt_memory_extract claim_next_extract_pool worker={worker_id}"),
-            self.claim_next_extract_pool_inner(config, worker_id, projects, job_timeout),
+            self.claim_next_extract_pool_inner(config, worker_id, sweep, job_timeout),
         )
         .await
     }
@@ -751,7 +789,7 @@ impl MemoryService {
         &self,
         config: &PromptMemoryExtractJobConfig,
         worker_id: &str,
-        projects: &[String],
+        sweep: &mut extraction_sweep::ExtractSweep,
         job_timeout: Duration,
     ) -> Result<Option<PromptMemoryExtractJob>> {
         let now = Utc::now();
@@ -764,35 +802,55 @@ impl MemoryService {
         let stale_before = now - ChronoDuration::seconds(lease_seconds);
         let window_size = config.pool_size.max(config.min_selected_runs as u64) as usize;
         let step = (window_size / 2).max(1);
-        for project in projects {
-            let terminal_fingerprints = with_worker_timeout(
-                DB_OPERATION_TIMEOUT,
-                &format!("prompt_memory_extract find_terminal_prompt_memory_extract_pool_fingerprints_by_project worker={worker_id} project={project}"),
-                self.timeline_store.find_terminal_prompt_memory_extract_pool_fingerprints_by_project(project),
-            ).await?;
-            let mut after = None;
-            loop {
-                // 多读一条判断是否已覆盖尾部；探测行不参与当前窗口的指纹或模型输入。
-                let mut refs = with_worker_timeout(
+        loop {
+            if sweep
+                .current
+                .as_ref()
+                .is_none_or(|project| project.finished)
+            {
+                let Some(project) = sweep.projects.next() else {
+                    return Ok(None);
+                };
+                let terminal_fingerprints = with_worker_timeout(
+                    DB_OPERATION_TIMEOUT,
+                    &format!("prompt_memory_extract find_terminal_prompt_memory_extract_pool_fingerprints_by_project worker={worker_id} project={project}"),
+                    self.timeline_store.find_terminal_prompt_memory_extract_pool_fingerprints_by_project(&project),
+                ).await?;
+                sweep.current = Some(extraction_sweep::ProjectSweep::new(
+                    project,
+                    terminal_fingerprints,
+                ));
+            }
+            let progress = sweep.current.as_mut().expect("current extraction project");
+            let project = progress.project.clone();
+            // 多读一条判断是否已覆盖尾部；探测行不参与当前窗口的指纹或模型输入。
+            let mut refs = with_worker_timeout(
                     DB_OPERATION_TIMEOUT,
                     &format!("prompt_memory_extract find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project worker={worker_id} project={project}"),
                     self.timeline_store.find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project(
-                        project,
-                        after,
+                        &project,
+                        progress.after,
                         (window_size + 1) as u64,
                     ),
                 )
                 .await?;
-                let has_more = refs.len() > window_size;
-                refs.truncate(window_size);
-                if refs.len() < config.min_selected_runs {
-                    break;
-                }
-                let job = build_prompt_memory_extract_job(project, &refs, config, now);
-                // Permanent outcomes need neither an upsert nor a claim round trip.
-                // Do not cache pending/failed/running/backend_disabled eligibility.
-                if !terminal_fingerprints.contains(&job.pool_fingerprint) {
-                    with_worker_timeout(
+            let has_more = refs.len() > window_size;
+            refs.truncate(window_size);
+            if refs.len() < config.min_selected_runs {
+                progress.finished = true;
+                continue;
+            }
+            let job = build_prompt_memory_extract_job(&project, &refs, config, now);
+            // Advance even when another worker wins the atomic claim. Completion
+            // can rewind only the small neighborhood changed by consumed evidence.
+            progress.advance(&refs, step, has_more);
+            // Permanent outcomes need neither an upsert nor a claim round trip.
+            // Do not cache pending/failed/running/backend_disabled eligibility.
+            if !progress
+                .terminal_fingerprints
+                .contains(&job.pool_fingerprint)
+            {
+                with_worker_timeout(
                         DB_OPERATION_TIMEOUT,
                         &format!("prompt_memory_extract upsert_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
                         self.timeline_store.upsert_prompt_memory_extract_job(&job),
@@ -821,15 +879,8 @@ impl MemoryService {
                         );
                         return Ok(Some(claimed));
                     }
-                }
-                if !has_more {
-                    break;
-                }
-                let last_in_step = &refs[step - 1];
-                after = Some((last_in_step.created_at, last_in_step.id));
             }
         }
-        Ok(None)
     }
 
     async fn process_claimed_prompt_memory_extract_job(
@@ -858,7 +909,7 @@ impl MemoryService {
             .await?;
         let existing_topics = self
             .timeline_store
-            .find_memory_topics_by_project(project, 300)
+            .find_memory_topics_for_extraction(project)
             .await?;
         let existing_prompt_memories = self
             .timeline_store
@@ -912,6 +963,42 @@ impl MemoryService {
         existing_prompt_memories: &[PromptMemory],
         extraction: PromptMemoryPoolExtraction,
     ) -> Result<ExtractPoolOutcome> {
+        let consumed = match &extraction {
+            PromptMemoryPoolExtraction::Create(c) => c.source_prompt_run_ids.clone(),
+            PromptMemoryPoolExtraction::CreateVersion(v) => {
+                v.candidate.source_prompt_run_ids.clone()
+            }
+            PromptMemoryPoolExtraction::CreateParallel(p) => {
+                p.candidate.source_prompt_run_ids.clone()
+            }
+            PromptMemoryPoolExtraction::CreateConflict(c) => {
+                c.candidate.source_prompt_run_ids.clone()
+            }
+            PromptMemoryPoolExtraction::MergeIntoExisting(m) => m.source_prompt_run_ids.clone(),
+            PromptMemoryPoolExtraction::Skip(_) => Vec::new(),
+        };
+        let target_id = match &extraction {
+            PromptMemoryPoolExtraction::CreateVersion(v) => Some(v.target_prompt_memory_id),
+            PromptMemoryPoolExtraction::CreateConflict(c) => Some(c.target_prompt_memory_id),
+            PromptMemoryPoolExtraction::CreateParallel(p) => p.related_prompt_memory_id,
+            _ => None,
+        };
+        // Re-read after the LLM call: the target may have been moved or merged meanwhile.
+        let current_target = if let Some(id) = target_id {
+            self.timeline_store.get_prompt_memory(id).await?
+        } else {
+            None
+        };
+        let topics = if current_target.is_some() {
+            self.extraction_topics_by_id(project).await?
+        } else {
+            HashMap::new()
+        };
+        let extraction = prompt_memory_extraction::enforce_topic_boundary(
+            extraction,
+            current_target.as_slice(),
+            &topics,
+        );
         match extraction {
             PromptMemoryPoolExtraction::MergeIntoExisting(merge) => {
                 let binding = self
@@ -1003,24 +1090,12 @@ impl MemoryService {
                 );
             }
             PromptMemoryPoolExtraction::CreateParallel(parallel) => {
-                let candidate_topic_key = parallel.candidate.normalized_topic_key();
-                let related_topic_id = parallel
-                    .related_prompt_memory_id
-                    .and_then(|id| existing_prompt_memories.iter().find(|m| m.id == id))
-                    .and_then(|memory| memory.topic_id);
-                let inherited_topic_id = related_topic_id.filter(|id| {
-                    candidate_topic_key == "general"
-                        || *id == deterministic_memory_topic_id(project, &candidate_topic_key)
-                });
+                let inherited_topic_id = current_target.as_ref().and_then(|memory| memory.topic_id);
                 let topic_id = self
                     .ensure_topic_for_candidate(project, &parallel.candidate, inherited_topic_id)
                     .await?;
                 let (relation_type, related_id, result_type) =
-                    if related_topic_id != inherited_topic_id {
-                        ("initial", None, "create")
-                    } else {
-                        ("parallel", parallel.related_prompt_memory_id, "parallel")
-                    };
+                    ("parallel", parallel.related_prompt_memory_id, "parallel");
                 let prompt_memory = prompt_memory_from_candidate(
                     &parallel.candidate,
                     Some(topic_id),
@@ -1059,9 +1134,7 @@ impl MemoryService {
                 );
             }
             PromptMemoryPoolExtraction::CreateVersion(version) => {
-                let target = existing_prompt_memories
-                    .iter()
-                    .find(|memory| memory.id == version.target_prompt_memory_id);
+                let target = current_target.as_ref();
                 let topic_id = self
                     .ensure_topic_for_candidate(
                         project,
@@ -1074,6 +1147,8 @@ impl MemoryService {
                     .unwrap_or(version.target_prompt_memory_id);
                 let next_version_no = existing_prompt_memories
                     .iter()
+                    .filter(|memory| Some(memory.id) != target_id)
+                    .chain(current_target.iter())
                     .filter(|memory| {
                         memory.knowledge_series_id.unwrap_or(memory.id) == series_id
                             || memory.id == version.target_prompt_memory_id
@@ -1122,9 +1197,7 @@ impl MemoryService {
                 );
             }
             PromptMemoryPoolExtraction::CreateConflict(conflict) => {
-                let target = existing_prompt_memories
-                    .iter()
-                    .find(|memory| memory.id == conflict.target_prompt_memory_id);
+                let target = current_target.as_ref();
                 let topic_id = self
                     .ensure_topic_for_candidate(
                         project,
@@ -1172,7 +1245,7 @@ impl MemoryService {
                 );
             }
         }
-        Ok(ExtractPoolOutcome::Succeeded)
+        Ok(ExtractPoolOutcome::Succeeded(consumed))
     }
 
     async fn run_prompt_memory_lifecycle_job_sweep(
@@ -2256,6 +2329,7 @@ mod tests {
     mod global_recall;
     mod governance;
     mod sqlite;
+    mod topic_boundaries;
     mod worker_timeouts;
 
     use std::{
@@ -2352,7 +2426,10 @@ mod tests {
 
         async fn upsert_memory_topic(&self, topic: &MemoryTopic) -> Result<()> {
             let mut state = self.state.lock().unwrap();
-            if !state.memory_topics.iter().any(|item| item.id == topic.id) {
+            if !state.memory_topics.iter().any(|item| {
+                item.id == topic.id
+                    || (item.project == topic.project && item.topic_key == topic.topic_key)
+            }) {
                 state.memory_topics.push(topic.clone());
             }
             Ok(())
@@ -2372,6 +2449,32 @@ mod tests {
                 .filter(|topic| topic.project == project && topic.status == "active")
                 .cloned()
                 .collect())
+        }
+
+        async fn find_memory_topics_for_extraction(
+            &self,
+            project: &str,
+        ) -> Result<Vec<MemoryTopic>> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .memory_topics
+                .iter()
+                .filter(|topic| topic.project == project)
+                .cloned()
+                .collect())
+        }
+
+        async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>> {
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .saved_prompt_memories
+                .iter()
+                .find(|memory| memory.id == id)
+                .cloned())
         }
 
         async fn insert_prompt_memory(&self, prompt_memory: &PromptMemory) -> Result<Option<Uuid>> {

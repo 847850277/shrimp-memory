@@ -123,6 +123,20 @@ pub struct MemoryTopicReadQuery {
     pub limit: u64,
 }
 
+impl MemoryTopicReadQuery {
+    /// Identity resolution needs the complete catalog, including merge aliases.
+    pub(crate) fn for_project_extraction(project: &str) -> Self {
+        Self {
+            ids: Vec::new(),
+            id: None,
+            project: Some(project.to_owned()),
+            topic_key: None,
+            status: None,
+            limit: i64::MAX as u64,
+        }
+    }
+}
+
 impl TypedTimelineQuery for MemoryTopicReadQuery {
     type Output = Vec<MemoryTopic>;
 

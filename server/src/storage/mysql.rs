@@ -612,6 +612,7 @@ impl TimelineWriteStore for MysqlStore {
     }
 
     /// 按项目读取活跃话题列表，供归纳与召回阶段复用。
+    #[cfg(test)]
     async fn find_memory_topics_by_project(
         &self,
         project: &str,
@@ -634,6 +635,18 @@ impl TimelineWriteStore for MysqlStore {
         .map(|row| row.into_domain())
         .collect::<Result<Vec<_>>>()?;
         Ok(topics)
+    }
+
+    async fn find_memory_topics_for_extraction(&self, project: &str) -> Result<Vec<MemoryTopic>> {
+        self.fetch(MemoryTopicReadQuery::for_project_extraction(project))
+            .await
+    }
+
+    async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>> {
+        Ok(self
+            .fetch(PromptMemoryReadQuery::by_id(id.to_string()))
+            .await?
+            .pop())
     }
 
     /// 写入一条提示记忆。

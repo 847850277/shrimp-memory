@@ -21,9 +21,9 @@ use uuid::Uuid;
 use crate::{
     config::{LlmDigestConfig, PromptMemoryExtractJobConfig, PromptRunDigestConfig},
     domain::{
-        derive_topic_key_from_scope_key, deterministic_memory_topic_id, normalize_environment,
-        normalize_topic_key, normalize_verification_status, MemoryTopic, PromptMemory,
-        PromptMemoryCandidate, PromptRun, PromptRunTag,
+        derive_topic_key_from_scope_key, normalize_environment, normalize_topic_key,
+        normalize_verification_status, MemoryTopic, PromptMemory, PromptMemoryCandidate, PromptRun,
+        PromptRunTag,
     },
 };
 
@@ -33,7 +33,10 @@ use super::llm_client::{
     ChatMessage,
 };
 #[cfg(test)]
-use crate::config::{LlmProvider, PromptRunLogMode};
+use crate::{
+    config::{LlmProvider, PromptRunLogMode},
+    domain::deterministic_memory_topic_id,
+};
 use parser::{
     parse_prompt_memory_dedup_response, parse_prompt_memory_lifecycle_response,
     parse_prompt_memory_pool_response,
@@ -361,6 +364,7 @@ async fn dedupe_candidate_with_llm(
                 return build_pool_extraction_from_dedup_response(
                     candidate,
                     &similar_prompt_memories,
+                    &topics_by_id,
                     decision,
                 );
             }
@@ -646,6 +650,7 @@ fn build_pool_extraction_from_llm_response(
 fn build_pool_extraction_from_dedup_response(
     candidate: PromptMemoryCandidate,
     existing_prompt_memories: &[PromptMemory],
+    topics_by_id: &HashMap<Uuid, MemoryTopic>,
     decision: LlmPromptMemoryDedupResponse,
 ) -> Result<Option<PromptMemoryPoolExtraction>> {
     let target_id = decision
@@ -657,7 +662,7 @@ fn build_pool_extraction_from_dedup_response(
         .or(decision.reject_reason)
         .or(decision.skip_reason);
 
-    match decision.decision.as_deref().unwrap_or("parallel") {
+    let extraction = match decision.decision.as_deref().unwrap_or("parallel") {
         "merge" | "merge_into_existing" => {
             let prompt_memory_id =
                 target_id.ok_or_else(|| anyhow!("prompt memory governance merge missed target id"))?;
@@ -681,7 +686,7 @@ fn build_pool_extraction_from_dedup_response(
         "new_version" | "version" | "version_update" => {
             let target_prompt_memory_id = target_id
                 .ok_or_else(|| anyhow!("prompt memory governance new_version missed target id"))?;
-            let target = existing_prompt_memories
+            existing_prompt_memories
                 .iter()
                 .find(|prompt_memory| prompt_memory.id == target_prompt_memory_id)
                 .ok_or_else(|| {
@@ -690,14 +695,6 @@ fn build_pool_extraction_from_dedup_response(
                         target_prompt_memory_id
                     )
                 })?;
-            if !is_same_topic_for_version(&candidate, target) {
-                warn!(
-                    candidate_topic_key = %candidate.normalized_topic_key(),
-                    target_prompt_memory_id = %target.id,
-                    "prompt memory governance new_version crossed topic boundary; creating separate topic instead"
-                );
-                return Ok(Some(PromptMemoryPoolExtraction::Create(candidate)));
-            }
             Ok(Some(PromptMemoryPoolExtraction::CreateVersion(
                 PromptMemoryVersionCandidate {
                     candidate,
@@ -737,11 +734,7 @@ fn build_pool_extraction_from_dedup_response(
         }
         "new_topic" => Ok(Some(PromptMemoryPoolExtraction::Create(candidate))),
         "parallel" => {
-            let related_prompt_memory_id = target_id.filter(|id| {
-                existing_prompt_memories
-                    .iter()
-                    .any(|prompt_memory| prompt_memory.id == *id)
-            });
+            let related_prompt_memory_id = target_id;
             Ok(Some(PromptMemoryPoolExtraction::CreateParallel(
                 PromptMemoryParallelCandidate {
                     candidate,
@@ -754,37 +747,69 @@ fn build_pool_extraction_from_dedup_response(
         other => Err(anyhow!(
             "unsupported prompt memory governance decision: {other}"
         )),
-    }
+    }?;
+    Ok(extraction.map(|extraction| {
+        enforce_topic_boundary(extraction, existing_prompt_memories, topics_by_id)
+    }))
 }
 
-fn is_same_topic_for_version(candidate: &PromptMemoryCandidate, target: &PromptMemory) -> bool {
-    let Some(project) = candidate
-        .project
-        .as_deref()
-        .map(str::trim)
-        .filter(|project| !project.is_empty())
-    else {
-        return false;
-    };
-    if target.project.as_deref().map(str::trim) != Some(project) {
-        return false;
-    }
-    let candidate_topic_key = candidate.normalized_topic_key();
-    if candidate_topic_key == "general" {
-        return true;
-    }
-    let candidate_topic_id = deterministic_memory_topic_id(project, &candidate_topic_key);
-    let target_topic_id = match target.topic_id {
-        Some(topic_id) => topic_id,
-        None => {
-            let derived = derive_topic_key_from_scope_key(&target.scope_key);
-            if derived == "general" {
-                return true;
-            }
-            deterministic_memory_topic_id(project, &derived)
+/// Both LLM governance and the final write path must enforce the same boundary.
+pub(super) fn enforce_topic_boundary(
+    extraction: PromptMemoryPoolExtraction,
+    existing_prompt_memories: &[PromptMemory],
+    topics_by_id: &HashMap<Uuid, MemoryTopic>,
+) -> PromptMemoryPoolExtraction {
+    let (candidate, target_id, decision) = match &extraction {
+        PromptMemoryPoolExtraction::CreateVersion(v) => {
+            (&v.candidate, Some(v.target_prompt_memory_id), "new_version")
         }
+        PromptMemoryPoolExtraction::CreateConflict(c) => {
+            (&c.candidate, Some(c.target_prompt_memory_id), "conflict")
+        }
+        PromptMemoryPoolExtraction::CreateParallel(p) => {
+            (&p.candidate, p.related_prompt_memory_id, "parallel")
+        }
+        _ => return extraction,
     };
-    candidate_topic_id == target_topic_id
+    let target = target_id.and_then(|id| existing_prompt_memories.iter().find(|m| m.id == id));
+    if target.is_some_and(|target| is_same_topic_for_version(candidate, target, topics_by_id)) {
+        return extraction;
+    }
+    let reason = match target {
+        None => "target_missing",
+        Some(target)
+            if candidate.project.as_deref().map(str::trim)
+                != target.project.as_deref().map(str::trim) =>
+        {
+            "project_mismatch"
+        }
+        Some(_) => "topic_mismatch_or_unresolved",
+    };
+    warn!(decision, reason, ?target_id, candidate_topic_key = %candidate.normalized_topic_key(),
+        "prompt memory relation crossed topic boundary; creating independent memory");
+    let mut candidate = match extraction {
+        PromptMemoryPoolExtraction::CreateVersion(v) => v.candidate,
+        PromptMemoryPoolExtraction::CreateConflict(c) => c.candidate,
+        PromptMemoryPoolExtraction::CreateParallel(p) => p.candidate,
+        _ => unreachable!(),
+    };
+    if !candidate.metadata.is_object() {
+        candidate.metadata = json!({"original_metadata": candidate.metadata});
+    }
+    candidate.metadata["topic_boundary_downgrade"] = json!({
+        "decision": decision,
+        "reason": reason,
+        "target_prompt_memory_id": target_id,
+    });
+    PromptMemoryPoolExtraction::Create(candidate)
+}
+
+fn is_same_topic_for_version(
+    candidate: &PromptMemoryCandidate,
+    target: &PromptMemory,
+    topics_by_id: &HashMap<Uuid, MemoryTopic>,
+) -> bool {
+    super::topic_identity::same_topic(candidate, target, topics_by_id)
 }
 
 fn similar_existing_prompt_memories(
@@ -794,27 +819,13 @@ fn similar_existing_prompt_memories(
     limit: usize,
 ) -> Vec<PromptMemory> {
     let candidate_text = candidate_search_text(candidate);
-    let candidate_topic_key = candidate.normalized_topic_key();
-    let candidate_topic_id = candidate
-        .project
-        .as_deref()
-        .map(|project| deterministic_memory_topic_id(project, &candidate_topic_key));
-
     let mut scored = existing_prompt_memories
         .iter()
         .filter(|prompt_memory| {
             prompt_memory.status == "active" && prompt_memory.invalid_at.is_none()
         })
         .map(|prompt_memory| {
-            let existing_topic_key = prompt_memory
-                .topic_id
-                .and_then(|topic_id| topics_by_id.get(&topic_id))
-                .map(|topic| topic.topic_key.clone())
-                .unwrap_or_else(|| derive_topic_key_from_scope_key(&prompt_memory.scope_key));
-            let same_topic = candidate_topic_id
-                .zip(prompt_memory.topic_id)
-                .is_some_and(|(left, right)| left == right)
-                || existing_topic_key == candidate_topic_key;
+            let same_topic = is_same_topic_for_version(candidate, prompt_memory, topics_by_id);
             let scope_score: f32 = if prompt_memory.scope_key == candidate.scope_key {
                 1.0
             } else if same_topic {
@@ -947,6 +958,7 @@ pub(super) fn extract_test_selection(
 
 #[cfg(test)]
 mod tests {
+    mod topic_boundaries;
     use super::*;
 
     #[test]
@@ -1478,14 +1490,21 @@ mod tests {
             ("parallel", Some("New Module"), false),
             ("parallel", None, false),
             ("parallel", Some("Old Module"), true),
-            ("parallel", Some("general"), true),
+            ("parallel", Some("general"), false),
+            ("parallel", Some("纯中文话题"), false),
         ] {
             let scope = if key.is_none() {
                 "new-module/feature"
             } else {
                 "shared/feature"
             };
-            let expected_key = if inherits { "old-module" } else { "new-module" };
+            let expected_key = if inherits {
+                "old-module"
+            } else if key.is_some_and(|key| normalize_topic_key(key) == "general") {
+                "general"
+            } else {
+                "new-module"
+            };
             let relation = if inherits { "parallel" } else { "initial" };
             let store = Arc::new(RecordingTimelineStore::default());
             let service = MemoryService::new(store.clone());
@@ -1513,10 +1532,14 @@ mod tests {
             let id = candidate.id;
             let response = json!({"decision": decision, "target_prompt_memory_id": old_id});
             let parsed = parse_prompt_memory_dedup_response(&response.to_string()).unwrap();
-            let extraction =
-                build_pool_extraction_from_dedup_response(candidate, &existing, parsed)
-                    .unwrap()
-                    .unwrap();
+            let extraction = build_pool_extraction_from_dedup_response(
+                candidate,
+                &existing,
+                &service.extraction_topics_by_id(project).await.unwrap(),
+                parsed,
+            )
+            .unwrap()
+            .unwrap();
             service
                 .apply_prompt_memory_pool_extraction("test", project, &job, &existing, extraction)
                 .await
@@ -1602,6 +1625,7 @@ mod tests {
                     assert!(build_pool_extraction_from_dedup_response(
                         candidate.clone(),
                         &existing,
+                        &service.extraction_topics_by_id(project).await.unwrap(),
                         response
                     )
                     .is_err());
@@ -1616,10 +1640,14 @@ mod tests {
                     .to_string(),
                 )
                 .unwrap();
-                let extraction =
-                    build_pool_extraction_from_dedup_response(candidate, &existing, response)
-                        .unwrap()
-                        .unwrap();
+                let extraction = build_pool_extraction_from_dedup_response(
+                    candidate,
+                    &existing,
+                    &service.extraction_topics_by_id(project).await.unwrap(),
+                    response,
+                )
+                .unwrap()
+                .unwrap();
                 assert!(matches!(
                     extraction,
                     PromptMemoryPoolExtraction::CreateVersion(_)
@@ -1689,6 +1717,7 @@ mod tests {
         let merged = build_pool_extraction_from_dedup_response(
             make_candidate(),
             std::slice::from_ref(&existing_memory),
+            &test_topics(&["memory-extraction-policy"]),
             LlmPromptMemoryDedupResponse {
                 decision: Some("merge".to_string()),
                 target_prompt_memory_id: Some(existing_memory_id),
@@ -1710,6 +1739,7 @@ mod tests {
         let versioned = build_pool_extraction_from_dedup_response(
             make_candidate(),
             std::slice::from_ref(&existing_memory),
+            &test_topics(&["memory-extraction-policy"]),
             LlmPromptMemoryDedupResponse {
                 decision: Some("new_version".to_string()),
                 target_prompt_memory_id: Some(existing_memory_id),
@@ -1731,6 +1761,7 @@ mod tests {
         let parallel = build_pool_extraction_from_dedup_response(
             make_candidate(),
             std::slice::from_ref(&existing_memory),
+            &test_topics(&["memory-extraction-policy"]),
             LlmPromptMemoryDedupResponse {
                 decision: Some("parallel".to_string()),
                 target_prompt_memory_id: Some(existing_memory_id),
@@ -1762,6 +1793,7 @@ mod tests {
             let created = build_pool_extraction_from_dedup_response(
                 make_candidate(),
                 std::slice::from_ref(&existing_memory),
+                &test_topics(&["memory-extraction-policy"]),
                 response,
             )
             .unwrap();
@@ -1775,6 +1807,7 @@ mod tests {
         let conflict = build_pool_extraction_from_dedup_response(
             make_candidate(),
             std::slice::from_ref(&existing_memory),
+            &test_topics(&["memory-extraction-policy"]),
             LlmPromptMemoryDedupResponse {
                 decision: Some("conflict".to_string()),
                 target_prompt_memory_id: Some(existing_memory_id),
@@ -1936,6 +1969,24 @@ mod tests {
         }
     }
 
+    fn test_topics(keys: &[&str]) -> HashMap<Uuid, MemoryTopic> {
+        keys.iter()
+            .map(|key| {
+                let topic = MemoryTopic {
+                    id: deterministic_memory_topic_id("shrimp-memory-rs", key),
+                    project: "shrimp-memory-rs".into(),
+                    topic_key: (*key).into(),
+                    title: (*key).into(),
+                    description: None,
+                    status: "active".into(),
+                    metadata: json!({}),
+                    created_at: Utc::now(),
+                };
+                (topic.id, topic)
+            })
+            .collect()
+    }
+
     fn build_test_memory(id: Uuid, title: &str, prompt: &str) -> PromptMemory {
         PromptMemory {
             id,
@@ -2006,6 +2057,7 @@ mod tests {
         let same = build_pool_extraction_from_dedup_response(
             make_candidate("llm-backend"),
             std::slice::from_ref(&target),
+            &test_topics(&["llm-backend"]),
             decision(),
         )
         .unwrap()
@@ -2019,6 +2071,7 @@ mod tests {
         let diff = build_pool_extraction_from_dedup_response(
             make_candidate("sql-schema"),
             std::slice::from_ref(&target),
+            &test_topics(&["llm-backend"]),
             decision(),
         )
         .unwrap()

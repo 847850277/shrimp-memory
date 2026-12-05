@@ -59,11 +59,16 @@ pub trait TimelineWriteStore: Send + Sync {
     async fn curate_prompt_memory(&self, id: Uuid, patch: &CurateMemory) -> Result<PromptMemory>;
     async fn merge_topics(&self, request: &MergeTopics) -> Result<TopicMergeResult>;
     async fn upsert_memory_topic(&self, topic: &MemoryTopic) -> Result<()>;
+    #[cfg(test)]
     async fn find_memory_topics_by_project(
         &self,
         project: &str,
         limit: u64,
     ) -> Result<Vec<MemoryTopic>>;
+    /// Complete project catalog, including archived aliases needed to resolve merges.
+    /// Unlike the display list, this must not truncate redirect chains.
+    async fn find_memory_topics_for_extraction(&self, project: &str) -> Result<Vec<MemoryTopic>>;
+    async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>>;
     async fn insert_prompt_memory(&self, prompt_memory: &PromptMemory) -> Result<Option<Uuid>>;
     async fn update_prompt_memory_lifecycle(
         &self,

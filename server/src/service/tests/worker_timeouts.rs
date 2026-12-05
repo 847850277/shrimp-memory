@@ -242,7 +242,7 @@ async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
         .claim_next_extract_pool(
             &Default::default(),
             "claim-budget-test",
-            &projects,
+            &mut crate::service::extraction_sweep::ExtractSweep::new(projects),
             llm_job_timeout(Duration::ZERO),
         )
         .await
@@ -255,7 +255,7 @@ async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
         .claim_next_extract_pool(
             &Default::default(),
             "claim-budget-test",
-            &["recovered".into()],
+            &mut crate::service::extraction_sweep::ExtractSweep::new(vec!["recovered".into()]),
             llm_job_timeout(Duration::ZERO),
         )
         .await

@@ -34,6 +34,172 @@ fn skip() -> PromptMemoryPoolExtraction {
     })
 }
 
+#[tokio::test]
+async fn full_sweep_query_counts_are_linear_with_fresh_and_historical_skips() {
+    for count in [513_usize, 1000] {
+        for historical in [false, true] {
+            let store = Arc::new(RecordingTimelineStore::default());
+            let ids = seed_runs(&store, "project", count);
+            let config = PromptMemoryExtractJobConfig {
+                full_sweep: true,
+                ..Default::default()
+            };
+            let size = config.pool_size as usize;
+            let step = size / 2;
+            let window_count = (count - size).div_ceil(step) + 1;
+            let mut cached = 0;
+            if historical {
+                let mut state = store.state.lock().unwrap();
+                let refs = state
+                    .saved_prompt_runs
+                    .iter()
+                    .map(PromptRunPoolRef::from)
+                    .collect::<Vec<_>>();
+                for (index, start) in (0..count).step_by(step).take(window_count).enumerate() {
+                    if index % 10 == 0 {
+                        continue;
+                    }
+                    let mut job = build_prompt_memory_extract_job(
+                        "project",
+                        &refs[start..(start + size).min(count)],
+                        &config,
+                        Utc::now(),
+                    );
+                    job.status = "skipped".into();
+                    job.result_type = Some("skip".into());
+                    state.extract_jobs.push(job);
+                    cached += 1;
+                }
+            }
+            let extractor = MockExtractor(|_: &[PromptRun], _: &[PromptRunTag]| Ok(Some(skip())));
+            MemoryService::new(store.clone())
+                .run_prompt_memory_extract_job_sweep(&config, &extractor, "linear-test")
+                .await
+                .unwrap();
+            let state = store.state.lock().unwrap();
+            let calls = |name| state.store_calls.iter().filter(|op| **op == name).count();
+            assert_eq!(
+                calls("find_terminal_prompt_memory_extract_pool_fingerprints_by_project"),
+                1
+            );
+            assert_eq!(calls("find_prompt_run_projects_without_prompt_memory"), 1);
+            assert_eq!(
+                calls("find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project"),
+                window_count
+            );
+            assert!(window_count <= 2 * count.div_ceil(size));
+            assert_eq!(calls("get_prompt_runs_by_ids"), window_count - cached);
+            assert_eq!(state.extract_jobs.len(), window_count);
+            for start in (0..count).step_by(step).take(window_count) {
+                let window = &ids[start..(start + size).min(count)];
+                assert!(state
+                    .extract_jobs
+                    .iter()
+                    .any(|j| j.status == "skipped" && j.pool_run_ids == window));
+            }
+            assert!(state.extracted_prompt_runs.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_success_near_the_tail_only_revisits_overlapping_windows() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let mut ids = seed_runs(&store, "project", 997);
+    ids.extend(seed_messages(&store, "project", ["tail-fact"; 3]));
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+        select_theme(runs, tags, "tail-fact")
+    });
+    MemoryService::new(store.clone())
+        .run_prompt_memory_extract_job_sweep(&config, &extractor, "linear-test")
+        .await
+        .unwrap();
+    let state = store.state.lock().unwrap();
+    let calls = |name| state.store_calls.iter().filter(|op| **op == name).count();
+    let windows =
+        (ids.len() - config.pool_size as usize).div_ceil(config.pool_size as usize / 2) + 1;
+    assert!(
+        calls("find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project") <= windows + 2
+    );
+    assert_eq!(
+        calls("find_terminal_prompt_memory_extract_pool_fingerprints_by_project"),
+        1
+    );
+    assert_eq!(state.extracted_prompt_runs, ids[997..]);
+    // The remaining tail is regrouped and visited in the same sweep.
+    assert!(state
+        .extract_jobs
+        .iter()
+        .any(|j| j.status == "skipped" && j.pool_run_ids.last() == Some(&ids[996])));
+}
+
+struct YieldingSkipExtractor;
+
+#[async_trait::async_trait]
+impl PromptMemoryPoolExtractor for YieldingSkipExtractor {
+    fn is_enabled(&self) -> bool {
+        true
+    }
+
+    async fn extract(
+        &self,
+        _: &PromptMemoryExtractJobConfig,
+        _: &[PromptRun],
+        _: &[PromptRunTag],
+        _: &[MemoryTopic],
+        _: &[PromptMemory],
+    ) -> Result<Option<PromptMemoryPoolExtraction>> {
+        // Allow the other worker to reach the running claim before this one completes.
+        tokio::task::yield_now().await;
+        Ok(Some(skip()))
+    }
+}
+
+#[tokio::test]
+async fn concurrent_full_sweeps_advance_past_lost_claims_without_duplicating_or_missing_windows() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let ids = seed_runs(&store, "project", 513);
+    let service = MemoryService::new(store.clone());
+    let config = PromptMemoryExtractJobConfig {
+        full_sweep: true,
+        ..Default::default()
+    };
+    let (left, right) = tokio::join!(
+        service.run_prompt_memory_extract_job_sweep(&config, &YieldingSkipExtractor, "left"),
+        service.run_prompt_memory_extract_job_sweep(&config, &YieldingSkipExtractor, "right"),
+    );
+    left.unwrap();
+    right.unwrap();
+    let state = store.state.lock().unwrap();
+    let size = config.pool_size as usize;
+    let windows = (ids.len() - size).div_ceil(size / 2) + 1;
+    assert_eq!(state.extract_jobs.len(), windows);
+    assert_eq!(state.loaded_run_batches.len(), windows);
+    assert!(state
+        .extract_jobs
+        .iter()
+        .all(|j| j.status == "skipped" && j.attempt_count == 1));
+    for start in (0..ids.len()).step_by(size / 2).take(windows) {
+        assert!(state
+            .extract_jobs
+            .iter()
+            .any(|j| j.pool_run_ids == ids[start..(start + size).min(ids.len())]));
+    }
+    let calls = |name| state.store_calls.iter().filter(|op| **op == name).count();
+    assert_eq!(
+        calls("find_terminal_prompt_memory_extract_pool_fingerprints_by_project"),
+        2
+    );
+    assert_eq!(
+        calls("find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project"),
+        2 * windows
+    );
+}
+
 pub(super) fn seed_runs(store: &RecordingTimelineStore, project: &str, n: usize) -> Vec<Uuid> {
     seed_messages(store, project, std::iter::repeat_n("request", n))
 }

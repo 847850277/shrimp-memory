@@ -7,6 +7,35 @@ fn compact(sql: &str) -> String {
 }
 
 #[tokio::test]
+async fn extraction_topic_catalog_keeps_aliases_and_does_not_use_the_display_limit() {
+    let db = RecordingExecutor::new(Ok(0), None);
+    let id = Uuid::new_v4();
+    db.replies.lock().unwrap().push_back(rbs::to_value(json!([{
+        "id": id, "project":"project's name", "topic_key":"old-topic", "title":"old", "status":"archived",
+        "metadata":json!({"merged_into_topic_id":Uuid::new_v4()}).to_string(), "created_at":"2026-01-01 00:00:00.000000"
+    }])).unwrap());
+    let topics = MemoryTopicMapper::query(
+        &db,
+        &MemoryTopicReadQuery::for_project_extraction("project's name"),
+    )
+    .await
+    .unwrap();
+    let topic = topics.into_iter().next().unwrap().into_domain().unwrap();
+    assert_eq!(topic.id, id);
+    assert_eq!(topic.status, "archived");
+    assert!(topic.metadata["merged_into_topic_id"].is_string());
+    let (sql, args) = db.statements.lock().unwrap().pop().unwrap();
+    let sql = compact(&sql);
+    assert!(!sql.contains("status ="));
+    assert!(sql.contains("project = ?"));
+    assert!(sql.ends_with("ORDER BY updated_at DESC, created_at DESC LIMIT ?"));
+    assert_eq!(
+        args,
+        [Value::from("project's name"), Value::from(i64::MAX as u64)]
+    );
+}
+
+#[tokio::test]
 async fn pool_refs_only_select_index_columns_and_preserve_full_scan_cursors_and_limits() {
     let db = RecordingExecutor::new(Ok(0), None);
     let at: DateTime<Utc> = "2025-02-10T23:59:59.987654Z".parse().unwrap();

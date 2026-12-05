@@ -7,6 +7,8 @@ use crate::domain::{MemoryTopic, PromptMemory, PromptMemoryCandidate, PromptRun,
 
 use super::text::compact_text;
 
+const STAGE_ONE_TOPIC_LIMIT: usize = 200;
+
 /// 构造候选抽取输入：提供摘要卡片、结构化标签、执行结果、请求限定片段及项目已有话题清单。
 pub(super) fn build_pool_user_prompt(
     prompt_runs: &[PromptRun],
@@ -20,14 +22,54 @@ pub(super) fn build_pool_user_prompt(
         .filter_map(|run| run.project.as_deref())
         .collect::<HashSet<_>>();
     let projects = projects.into_iter().collect::<Vec<_>>();
-    let topic_cards = existing_topics
+    let run_ids = prompt_runs.iter().map(|run| run.id).collect::<HashSet<_>>();
+    let window_text = prompt_runs
         .iter()
-        .take(40)
+        .flat_map(|run| {
+            [
+                digest_summary_for_run(run).unwrap_or_default(),
+                compact_request_excerpt(&run.request_text).unwrap_or_default(),
+            ]
+        })
+        .chain(
+            prompt_run_tags
+                .iter()
+                .filter(|tag| tag.status == "active" && run_ids.contains(&tag.prompt_run_id))
+                .map(|tag| {
+                    format!(
+                        "{} {}",
+                        tag.tag_value,
+                        tag.label.as_deref().unwrap_or_default()
+                    )
+                }),
+        )
+        .collect::<Vec<_>>()
+        .join("\n");
+    let mut ranked_topics = existing_topics
+        .iter()
+        .filter(|topic| topic.status == "active" && projects.contains(&topic.project.as_str()))
         .map(|topic| {
+            let score = [
+                &topic.topic_key,
+                &topic.title,
+                topic.description.as_deref().unwrap_or_default(),
+            ]
+            .iter()
+            .map(|text| super::super::text_similarity(text, &window_text))
+            .fold(0.0_f32, f32::max);
+            (score, topic)
+        })
+        .collect::<Vec<_>>();
+    // Stable ties preserve the store's most-recently-updated ordering.
+    ranked_topics.sort_by(|left, right| right.0.total_cmp(&left.0));
+    let topic_cards = ranked_topics
+        .into_iter()
+        .take(STAGE_ONE_TOPIC_LIMIT)
+        .map(|(_, topic)| {
             json!({
                 "topic_key": topic.topic_key.as_str(),
-                "title": topic.title.as_str(),
-                "description": topic.description.as_deref().map(|value| compact_text(value, 120)),
+                "title": compact_text(&topic.title, 60),
+                "description": topic.description.as_deref().map(|value| compact_text(value, 80)),
             })
         })
         .collect::<Vec<_>>();
@@ -119,13 +161,17 @@ pub(super) fn existing_prompt_memory_cards(
     prompt_memories
         .iter()
         .map(|prompt_memory| {
-            let topic = prompt_memory
-                .topic_id
-                .and_then(|topic_id| topics_by_id.get(&topic_id));
+            let identity = super::super::topic_identity::memory_topic_identity(prompt_memory, topics_by_id);
+            let topic = match identity {
+                Some(super::super::topic_identity::TopicIdentity::Persisted(id)) => topics_by_id.get(&id),
+                _ => None,
+            };
+            let key = topic.map(|t| t.topic_key.clone()).unwrap_or_else(|| crate::domain::fallback_topic_key(
+                prompt_memory.metadata.get("topic_key").and_then(|v| v.as_str()), &prompt_memory.scope_key));
             json!({
                 "id": prompt_memory.id,
                 "topic_id": prompt_memory.topic_id,
-                "topic_key": topic.map(|t| t.topic_key.as_str()),
+                "topic_key": key,
                 "topic_title": topic.map(|t| t.title.as_str()),
                 "knowledge_series_id": prompt_memory.knowledge_series_id,
                 "version_no": prompt_memory.version_no,
