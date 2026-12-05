@@ -524,10 +524,21 @@ impl MemoryService {
     ) {
         let worker_id = format!("memory-extract-{}", Uuid::new_v4());
         let config = normalize_prompt_memory_extract_job_config(config);
+        if let Some(llm) = prompt_run_digest_config.llm_config() {
+            if config.concurrency > 1 && llm.request_limits.max_concurrency < config.concurrency {
+                warn!(
+                    worker_id,
+                    extract_concurrency = config.concurrency,
+                    llm_max_concurrency = llm.request_limits.max_concurrency,
+                    "PROMPT_MEMORY_EXTRACT_CONCURRENCY exceeds LLM_MAX_CONCURRENCY; raise LLM_MAX_CONCURRENCY too, otherwise the shared LLM semaphore limits extraction concurrency (1 serializes LLM calls)"
+                );
+            }
+        }
         info!(
             worker_id,
             interval_seconds = config.interval_seconds,
             full_sweep = config.full_sweep,
+            concurrency = config.concurrency,
             pool_size = config.pool_size,
             min_selected_runs = config.min_selected_runs,
             max_selected_runs = config.max_selected_runs,
@@ -609,9 +620,58 @@ impl MemoryService {
         extractor: &dyn PromptMemoryPoolExtractor,
         worker_id: &str,
     ) -> Result<()> {
-        let job_timeout = llm_job_timeout(extractor.llm_timeout());
         let projects = self.pending_extract_projects(config, worker_id).await?;
-        let mut sweep = extraction_sweep::ExtractSweep::new(projects);
+        let queue = extraction_sweep::ExtractProjectQueue::new(projects);
+        let concurrency = config.concurrency.clamp(1, 16).min(queue.len());
+        let lanes = (0..concurrency).map(|slot| {
+            let queue = &queue;
+            async move {
+                let worker_id = format!("{worker_id}-slot-{}", slot + 1);
+                let mut first_error = None;
+                while let Some(project) = queue.next() {
+                    match self
+                        .run_prompt_memory_extract_project(config, extractor, &worker_id, &project)
+                        .await
+                    {
+                        Ok(processed) => {
+                            // An incremental tick budgets one claimed pool per lane.
+                            // Empty/cached projects do not consume that budget.
+                            if processed && !config.full_sweep {
+                                break;
+                            }
+                        }
+                        Err(error) => {
+                            error!(worker_id, project, error = %format!("{error:#}"),
+                                "prompt memory extract project failed; releasing project slot");
+                            first_error.get_or_insert(error);
+                            if !config.full_sweep {
+                                break;
+                            }
+                        }
+                    }
+                }
+                first_error.map_or(Ok(()), Err)
+            }
+        });
+        // Await every lane, including after an error. Dropping sibling futures on
+        // the first failure would cancel healthy projects and leave leased jobs.
+        for result in futures_util::future::join_all(lanes).await {
+            result?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether any pool was processed, so cached projects do not starve
+    /// later projects in incremental mode. All mutable scan state is project-local.
+    async fn run_prompt_memory_extract_project(
+        &self,
+        config: &PromptMemoryExtractJobConfig,
+        extractor: &dyn PromptMemoryPoolExtractor,
+        worker_id: &str,
+        project: &str,
+    ) -> Result<bool> {
+        let job_timeout = llm_job_timeout(extractor.llm_timeout());
+        let mut sweep = extraction_sweep::ExtractSweep::new(vec![project.to_owned()]);
         let mut succeeded = 0_u64;
         let mut skipped = 0_u64;
         let mut failed = 0_u64;
@@ -675,8 +735,8 @@ impl MemoryService {
                     )
                     .await
                     .with_context(|| format!("failed to record extract failure; original error: {error_chain}"))?;
-                    // A deadline failure ends this sweep, including full sweeps,
-                    // so the periodic loop can recover on the next tick.
+                    // A deadline ends only this project's sweep. Other projects
+                    // keep running; this one can recover on the next tick.
                     if !config.full_sweep || error.is::<tokio::time::error::Elapsed>() {
                         return Err(error);
                     }
@@ -694,7 +754,7 @@ impl MemoryService {
                 }
             }
             if !config.full_sweep {
-                return Ok(());
+                return Ok(true);
             }
 
             info!(
@@ -716,6 +776,7 @@ impl MemoryService {
             info!(
                 worker_id,
                 full_sweep = true,
+                project,
                 processed_pools = succeeded + skipped + failed,
                 succeeded,
                 skipped,
@@ -725,7 +786,7 @@ impl MemoryService {
                 "prompt memory full sweep finished"
             );
         }
-        Ok(())
+        Ok(succeeded + skipped + failed > 0)
     }
 
     async fn pending_extract_projects(
@@ -2012,6 +2073,7 @@ fn unique_uuids(values: Vec<Uuid>) -> Vec<Uuid> {
 fn normalize_prompt_memory_extract_job_config(
     mut config: PromptMemoryExtractJobConfig,
 ) -> PromptMemoryExtractJobConfig {
+    config.concurrency = config.concurrency.clamp(1, 16);
     config.pool_size = config.pool_size.clamp(3, 200);
     config.min_selected_runs = config.min_selected_runs.clamp(3, 8);
     config.max_selected_runs = config.max_selected_runs.clamp(config.min_selected_runs, 8);
@@ -2325,6 +2387,7 @@ fn validate_prompt_run_tag(tag: &PromptRunTag) -> Result<()> {
 #[cfg(test)]
 mod tests {
     mod console_routes;
+    mod extraction_concurrency;
     mod extraction_sweep;
     mod global_recall;
     mod governance;
@@ -2378,6 +2441,7 @@ mod tests {
         last_lifecycle_superseded_by: Option<Uuid>,
         prompt_run_tags: usize,
         last_extract_project_scan: Option<(usize, Option<String>, u64)>,
+        duplicate_extract_projects: bool,
         last_extract_job_result: Option<(String, Option<Uuid>)>,
         bound_prompt_runs: usize,
         extracted_prompt_runs: Vec<Uuid>,
@@ -2400,6 +2464,7 @@ mod tests {
     pub(super) struct RecordingTimelineStore {
         state: Mutex<StoreState>,
         stalls: Mutex<std::collections::HashMap<&'static str, worker_timeouts::StoreStall>>,
+        stalled_extract_projects: Mutex<HashSet<String>>,
         stalled_calls: std::sync::atomic::AtomicUsize,
     }
 
@@ -2636,6 +2701,14 @@ mod tests {
                 "find_terminal_prompt_memory_extract_pool_fingerprints_by_project",
             )
             .await;
+            let stalled = self
+                .stalled_extract_projects
+                .lock()
+                .unwrap()
+                .contains(project);
+            if stalled {
+                std::future::pending::<()>().await;
+            }
             Ok(self
                 .state
                 .lock()
@@ -2657,7 +2730,7 @@ mod tests {
             pool_fingerprint: &str,
             now: DateTime<Utc>,
             _stale_before: DateTime<Utc>,
-            _locked_by: &str,
+            locked_by: &str,
         ) -> Result<Option<PromptMemoryExtractJob>> {
             self.stall_if_requested("claim_prompt_memory_extract_job")
                 .await;
@@ -2672,6 +2745,8 @@ mod tests {
             });
             Ok(job.map(|j| {
                 j.status = "running".into();
+                j.locked_by = Some(locked_by.to_owned());
+                j.locked_at = Some(now);
                 j.attempt_count += 1;
                 j.clone()
             }))
@@ -2825,12 +2900,18 @@ mod tests {
                     *counts.entry(project).or_insert(0) += 1;
                 }
             }
+            let repetitions = if state.duplicate_extract_projects {
+                2
+            } else {
+                1
+            };
             Ok(counts
                 .into_iter()
                 .filter(|(_, count)| *count >= min_selected_runs)
+                .flat_map(|(project, _)| std::iter::repeat_n(project, repetitions))
                 .skip(offset as usize)
                 .take(limit as usize)
-                .map(|(project, _)| project.to_owned())
+                .map(str::to_owned)
                 .collect())
         }
 
@@ -2901,12 +2982,21 @@ mod tests {
 
         async fn find_active_prompt_memories_by_project(
             &self,
-            _project: &str,
-            _limit: u64,
+            project: &str,
+            limit: u64,
         ) -> Result<Vec<PromptMemory>> {
             self.stall_if_requested("find_active_prompt_memories_by_project")
                 .await;
-            Ok(self.state.lock().unwrap().saved_prompt_memories.clone())
+            Ok(self
+                .state
+                .lock()
+                .unwrap()
+                .saved_prompt_memories
+                .iter()
+                .filter(|m| m.project.as_deref() == Some(project) && m.status == "active")
+                .take(limit as usize)
+                .cloned()
+                .collect())
         }
 
         async fn find_prompt_memory_projects_with_active_memories(

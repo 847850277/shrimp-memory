@@ -64,6 +64,8 @@ pub struct PromptMemoryExtractJobConfig {
     pub enabled: bool,
     /// 每次唤醒后连续处理可认领的候选池。
     pub full_sweep: bool,
+    /// 单容器最多同时推进的项目数；同一项目始终串行。
+    pub concurrency: usize,
     /// 定时扫描间隔（秒）。
     pub interval_seconds: u64,
     /// 每轮从未提取 prompt_runs 中取出的候选池大小。
@@ -456,6 +458,14 @@ impl PromptMemoryExtractJobConfig {
             "PROMPT_MEMORY_EXTRACT_JOB_FULL_SWEEP",
             config.full_sweep,
         )?;
+        // Malformed opt-in concurrency falls back to serial execution.
+        config.concurrency = read_optional_usize(
+            source,
+            "PROMPT_MEMORY_EXTRACT_CONCURRENCY",
+            config.concurrency,
+        )
+        .unwrap_or(config.concurrency)
+        .clamp(1, 16);
         config.interval_seconds = read_optional_u64(
             source,
             "PROMPT_MEMORY_EXTRACT_JOB_INTERVAL_SECONDS",
@@ -528,6 +538,7 @@ impl Default for PromptMemoryExtractJobConfig {
         Self {
             enabled: true,
             full_sweep: false,
+            concurrency: 1,
             interval_seconds: 600,
             pool_size: 16,
             min_selected_runs: 3,
@@ -669,6 +680,33 @@ mod tests {
     use super::*;
 
     static DOTENV_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn prompt_memory_extract_concurrency_defaults_parses_and_bounds_values() {
+        assert_eq!(PromptMemoryExtractJobConfig::default().concurrency, 1);
+        for (value, expected) in [
+            (None, 1),
+            (Some("1"), 1),
+            (Some("2"), 2),
+            (Some("3"), 3),
+            (Some("16"), 16),
+            (Some("0"), 1),
+            (Some("17"), 16),
+            (Some("9999"), 16),
+            (Some("-1"), 1),
+            (Some("invalid"), 1),
+            (Some("2.5"), 1),
+            (Some("999999999999999999999999999999999999999"), 1),
+            (Some(""), 1),
+        ] {
+            let content = value
+                .map(|v| format!("PROMPT_MEMORY_EXTRACT_CONCURRENCY={v}\n"))
+                .unwrap_or_default();
+            let config = PromptMemoryExtractJobConfig::from_dotenv(&dotenv_from(&content))
+                .expect("load extract concurrency");
+            assert_eq!(config.concurrency, expected, "{value:?}");
+        }
+    }
 
     #[test]
     fn llm_request_limits_read_dotenv_and_validate_capacity() {

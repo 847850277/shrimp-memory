@@ -1,4 +1,7 @@
-use std::collections::{HashSet, VecDeque};
+use std::{
+    collections::{HashSet, VecDeque},
+    sync::Mutex,
+};
 
 use chrono::{DateTime, Utc};
 use uuid::Uuid;
@@ -7,8 +10,31 @@ use crate::{domain::PromptMemoryExtractJob, storage::PromptRunPoolRef};
 
 type Cursor = Option<(DateTime<Utc>, Uuid)>;
 
-/// Owned by one worker invocation. No shared mutable cache or lock spans an await;
-/// database claims remain the authority when workers encounter the same window.
+/// Each project is handed to exactly one lane for the entire tick. Taking a
+/// project is synchronous: no queue lock or shared sweep state spans an await.
+pub(super) struct ExtractProjectQueue(Mutex<std::vec::IntoIter<String>>);
+
+impl ExtractProjectQueue {
+    pub fn new(projects: Vec<String>) -> Self {
+        let mut seen = HashSet::new();
+        let projects: Vec<_> = projects
+            .into_iter()
+            .filter(|project| seen.insert(project.clone()))
+            .collect();
+        Self(Mutex::new(projects.into_iter()))
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.lock().expect("extract project queue").len()
+    }
+
+    pub fn next(&self) -> Option<String> {
+        self.0.lock().expect("extract project queue").next()
+    }
+}
+
+/// Owned by one lane. Its cursor, terminal cache and overlap history are never
+/// shared with another lane; database claims still arbitrate across containers.
 pub(super) struct ExtractSweep {
     pub projects: std::vec::IntoIter<String>,
     pub current: Option<ProjectSweep>,

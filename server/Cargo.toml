@@ -11,6 +11,7 @@ anyhow = "1.0"
 async-trait = "0.1"
 bigdecimal = { version = "0.4", features = ["serde-json"] }
 chrono = { version = "0.4", features = ["serde"] }
+futures-util = "0.3"
 rbatis = "4.6"
 rbdc-mysql = "4.7"
 rbs = "4.7"

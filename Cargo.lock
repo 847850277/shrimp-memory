@@ -2263,6 +2263,7 @@ dependencies = [
  "async-trait",
  "bigdecimal",
  "chrono",
+ "futures-util",
  "rbatis",
  "rbdc-mysql",
  "rbs",
