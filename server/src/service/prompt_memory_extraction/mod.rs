@@ -681,13 +681,23 @@ fn build_pool_extraction_from_dedup_response(
         "new_version" | "version" | "version_update" => {
             let target_prompt_memory_id = target_id
                 .ok_or_else(|| anyhow!("prompt memory governance new_version missed target id"))?;
-            ensure!(
-                existing_prompt_memories
-                    .iter()
-                    .any(|prompt_memory| prompt_memory.id == target_prompt_memory_id),
-                "prompt memory governance selected unknown new_version target_prompt_memory_id: {}",
-                target_prompt_memory_id
-            );
+            let target = existing_prompt_memories
+                .iter()
+                .find(|prompt_memory| prompt_memory.id == target_prompt_memory_id)
+                .ok_or_else(|| {
+                    anyhow!(
+                        "prompt memory governance selected unknown new_version target_prompt_memory_id: {}",
+                        target_prompt_memory_id
+                    )
+                })?;
+            if !is_same_topic_for_version(&candidate, target) {
+                warn!(
+                    candidate_topic_key = %candidate.normalized_topic_key(),
+                    target_prompt_memory_id = %target.id,
+                    "prompt memory governance new_version crossed topic boundary; creating separate topic instead"
+                );
+                return Ok(Some(PromptMemoryPoolExtraction::Create(candidate)));
+            }
             Ok(Some(PromptMemoryPoolExtraction::CreateVersion(
                 PromptMemoryVersionCandidate {
                     candidate,
@@ -745,6 +755,36 @@ fn build_pool_extraction_from_dedup_response(
             "unsupported prompt memory governance decision: {other}"
         )),
     }
+}
+
+fn is_same_topic_for_version(candidate: &PromptMemoryCandidate, target: &PromptMemory) -> bool {
+    let Some(project) = candidate
+        .project
+        .as_deref()
+        .map(str::trim)
+        .filter(|project| !project.is_empty())
+    else {
+        return false;
+    };
+    if target.project.as_deref().map(str::trim) != Some(project) {
+        return false;
+    }
+    let candidate_topic_key = candidate.normalized_topic_key();
+    if candidate_topic_key == "general" {
+        return true;
+    }
+    let candidate_topic_id = deterministic_memory_topic_id(project, &candidate_topic_key);
+    let target_topic_id = match target.topic_id {
+        Some(topic_id) => topic_id,
+        None => {
+            let derived = derive_topic_key_from_scope_key(&target.scope_key);
+            if derived == "general" {
+                return true;
+            }
+            deterministic_memory_topic_id(project, &derived)
+        }
+    };
+    candidate_topic_id == target_topic_id
 }
 
 fn similar_existing_prompt_memories(
@@ -1613,11 +1653,17 @@ mod tests {
         let existing_memory_id = Uuid::new_v4();
         let selected_run_id = Uuid::new_v4();
         let selected_tag_id = Uuid::new_v4();
-        let existing_memory = build_test_memory(
+        let mut existing_memory = build_test_memory(
             existing_memory_id,
             "提取频率为 30 分钟",
             "线上当前提取间隔为 30 分钟。",
         );
+        existing_memory.topic_id = Some(deterministic_memory_topic_id(
+            "shrimp-memory-rs",
+            "memory-extraction-policy",
+        ));
+        existing_memory.scope_key =
+            "project/shrimp-memory-rs/memory-extraction-policy/interval".to_string();
         let make_candidate = || PromptMemoryCandidate {
             id: Uuid::new_v4(),
             topic_key: Some("memory-extraction-policy".to_string()),
@@ -1914,5 +1960,72 @@ mod tests {
             metadata: json!({}),
             created_at: Utc::now(),
         }
+    }
+
+    #[test]
+    fn new_version_requires_same_topic_and_splits_distinct_topics() {
+        let target_id = Uuid::new_v4();
+        let mut target = build_test_memory(target_id, "LLM 后端 v1", "当前使用 NVIDIA 后端。");
+        target.topic_id = Some(deterministic_memory_topic_id(
+            "shrimp-memory-rs",
+            "llm-backend",
+        ));
+
+        let make_candidate = |topic_key: &str| PromptMemoryCandidate {
+            id: Uuid::new_v4(),
+            topic_key: Some(topic_key.to_string()),
+            topic_title: Some(topic_key.to_string()),
+            topic_description: None,
+            scope_key: format!("project/shrimp-memory-rs/{topic_key}/v2"),
+            project: Some("shrimp-memory-rs".to_string()),
+            title: "新进展".to_string(),
+            prompt: "更新后的结论。".to_string(),
+            rationale: None,
+            remark: None,
+            environment: Some("unknown".to_string()),
+            fact_time: Some(Utc::now()),
+            verification_status: "implemented_local".to_string(),
+            source_prompt_run_ids: vec![Uuid::new_v4()],
+            source_prompt_run_tag_ids: vec![Uuid::new_v4()],
+            confidence: Some(0.9),
+            metadata: json!({}),
+            created_at: Utc::now(),
+        };
+        let decision = || LlmPromptMemoryDedupResponse {
+            decision: Some("new_version".to_string()),
+            target_prompt_memory_id: Some(target_id),
+            merge_prompt_memory_id: None,
+            reason: Some("版本演进".to_string()),
+            merge_reason: None,
+            reject_reason: None,
+            skip_reason: None,
+            confidence: Some(0.9),
+        };
+
+        // 1. 同话题允许自然演进为新版本（不受 environment=unknown 阻拦）
+        let same = build_pool_extraction_from_dedup_response(
+            make_candidate("llm-backend"),
+            std::slice::from_ref(&target),
+            decision(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            same,
+            PromptMemoryPoolExtraction::CreateVersion(v) if v.target_prompt_memory_id == target_id
+        ));
+
+        // 2. 不同显式话题不允许挂到旧话题下演进，转为独立新话题
+        let diff = build_pool_extraction_from_dedup_response(
+            make_candidate("sql-schema"),
+            std::slice::from_ref(&target),
+            decision(),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            diff,
+            PromptMemoryPoolExtraction::Create(c) if c.normalized_topic_key() == "sql-schema"
+        ));
     }
 }
