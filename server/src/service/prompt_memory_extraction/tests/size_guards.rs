@@ -31,13 +31,31 @@ fn normal_cards_keep_the_fifty_percent_shrinkage_guard_in_unicode_chars() {
 }
 
 #[test]
+fn new_cards_accept_the_expanded_budget_in_unicode_chars() {
+    for chars in [1, 500, 5_000, 7_000, 9_000] {
+        assert!(validate_prompt_memory_size(&"新".repeat(chars), None).is_ok());
+    }
+    let error = validate_prompt_memory_size(&"新".repeat(9_001), None).unwrap_err();
+    assert_eq!(error.prompt_chars, 9_001);
+    assert_eq!(error.max_chars, 9_000);
+    assert_eq!(error.old_chars, None);
+}
+
+#[test]
+fn cards_below_the_soft_limit_can_grow_to_the_hard_limit() {
+    let old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(6_999));
+    let next = old.next_revision(Some(&draft(&old, 9_000))).unwrap();
+    assert_eq!(next.prompt.chars().count(), 9_000);
+}
+
+#[test]
 fn legacy_giant_cards_can_compress_without_losing_audit_or_curation() {
-    for old_chars in [3_501, 6_833, 10_000, 13_031] {
+    for old_chars in [7_001, 9_000, 10_000, 13_031] {
         let mut old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
         old.topic_id = Some(Uuid::new_v4());
         old.rationale = Some("保留用途".into());
         old.remark = Some("保留边界".into());
-        for new_chars in [1_750, 2_500, 3_500, 4_000, PROMPT_MEMORY_MAX_CHARS] {
+        for new_chars in [3_500, 5_000, 7_000, 8_000, PROMPT_MEMORY_MAX_CHARS] {
             if new_chars > old_chars {
                 continue;
             }
@@ -51,7 +69,7 @@ fn legacy_giant_cards_can_compress_without_losing_audit_or_curation() {
             assert_eq!(next.rationale, old.rationale);
             assert_eq!(next.remark, old.remark);
         }
-        let too_short = draft(&old, 1_749);
+        let too_short = draft(&old, 3_499);
         assert!(old.next_revision(Some(&too_short)).is_err());
         // Confirmations can still append evidence without rewriting a legacy body.
         let merged = old.next_revision(None).unwrap();
@@ -63,13 +81,13 @@ fn legacy_giant_cards_can_compress_without_losing_audit_or_curation() {
 #[test]
 fn hard_limit_and_oversized_growth_are_rejected_before_revision() {
     for (old_chars, new_chars) in [
-        (2_000, 4_501),
-        (3_500, 3_501),
-        (4_000, 4_001),
+        (2_000, 9_001),
+        (7_000, 7_001),
+        (8_000, 8_001),
         (10_000, 10_001),
     ] {
         let old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
-        let mut candidate = draft(&old, 2_500);
+        let mut candidate = draft(&old, 5_000);
         candidate.prompt = "新".repeat(new_chars);
         let error = old.next_revision(Some(&candidate)).unwrap_err();
         let size = error.downcast_ref::<PromptMemorySizeError>().unwrap();
@@ -82,7 +100,7 @@ fn hard_limit_and_oversized_growth_are_rejected_before_revision() {
 #[test]
 fn prompt_budget_and_per_card_limits_match_validation_without_truncating_legacy_input() {
     let small = build_test_memory(Uuid::new_v4(), "小卡", "abc中文");
-    let near = build_test_memory(Uuid::new_v4(), "软上限", &"旧".repeat(3_500));
+    let near = build_test_memory(Uuid::new_v4(), "软上限", &"旧".repeat(7_000));
     let giant = build_test_memory(Uuid::new_v4(), "历史巨卡", &"旧".repeat(10_000));
     let input: Value = serde_json::from_str(&build_dedup_user_prompt(
         &draft(&small, 500),
@@ -91,19 +109,22 @@ fn prompt_budget_and_per_card_limits_match_validation_without_truncating_legacy_
     .unwrap();
     let budget = &input["card_size_budget"];
     assert_eq!(budget["target_min_chars"], 500);
-    assert_eq!(budget["target_max_chars"], 2_500);
-    assert_eq!(budget["soft_max_chars"], 3_500);
-    assert_eq!(budget["hard_max_chars"], 4_500);
+    assert_eq!(budget["target_max_chars"], 5_000);
+    assert_eq!(budget["soft_max_chars"], 7_000);
+    assert_eq!(budget["hard_max_chars"], 9_000);
+    let (runs, tags) = tagged_pool(3);
+    let pool: Value = serde_json::from_str(&build_pool_user_prompt(&runs, &tags, 3, 10)).unwrap();
+    assert_eq!(pool["card_size_budget"], *budget);
     let cards = &input["similar_existing_prompt_memories"];
     assert_eq!(cards[0]["prompt_chars"], 5);
     assert_eq!(cards[0]["oversized"], false);
     assert_eq!(cards[0]["update_min_chars"], 3);
     assert_eq!(cards[1]["oversized"], true);
-    assert_eq!(cards[1]["update_max_chars"], 3_500);
+    assert_eq!(cards[1]["update_max_chars"], 7_000);
     assert_eq!(cards[2]["prompt_chars"], 10_000);
     assert_eq!(cards[2]["oversized"], true);
-    assert_eq!(cards[2]["update_min_chars"], 1_750);
-    assert_eq!(cards[2]["update_max_chars"], 4_500);
+    assert_eq!(cards[2]["update_min_chars"], 3_500);
+    assert_eq!(cards[2]["update_max_chars"], 9_000);
     assert_eq!(cards[2]["prompt"], giant.prompt);
     assert_eq!(input["candidate_prompt_memory"]["prompt_chars"], 500);
 }
@@ -125,7 +146,7 @@ fn dedup_rules_prefer_budgeted_updates_and_disallow_detail_or_replacement_splits
         for required in [
             "同一对象、接口、流程或脚本",
             "方案替换、状态推进、参数调整、版本适配及步骤/细节补充",
-            "< 3,500 字或可精炼容纳）时优先 update_memory",
+            "< 7,000 字或可精炼容纳）时优先 update_memory",
             "旧卡未覆盖新增细节 / 新字段 / 新章节”不能单独作为 create 理由",
             "版本升级 / 参数适配 / 融合工作较多”不构成 create 理由",
             "新方案整体替代旧方案 / 新旧结论相反”属于直接演进替换",
@@ -203,8 +224,8 @@ async fn sqlite_rechecks_size_before_consuming_runs_and_preserves_legacy_history
     stores.writer.insert_prompt_memory(&old).await?;
     let (runs, _) = tagged_pool(3);
     stores.writer.insert_prompt_run(&runs[0]).await?;
-    let mut candidate = draft(&old, 2_500);
-    candidate.prompt = "新".repeat(4_501);
+    let mut candidate = draft(&old, 5_000);
+    candidate.prompt = "新".repeat(9_001);
     assert!(stores
         .writer
         .update_prompt_memory_in_place(&old, Some(&candidate), &[runs[0].id], &[],)
@@ -222,13 +243,13 @@ async fn sqlite_rechecks_size_before_consuming_runs_and_preserves_legacy_history
     assert!(run.memory_extracted_at.is_none());
     assert!(run.prompt_memory_id.is_none());
 
-    candidate.prompt = "新".repeat(2_500);
+    candidate.prompt = "新".repeat(5_000);
     let saved = stores
         .writer
         .update_prompt_memory_in_place(&old, Some(&candidate), &[runs[0].id], &[])
         .await?;
     assert_eq!(saved.revision_no, old.revision_no + 1);
-    assert_eq!(saved.prompt.chars().count(), 2_500);
+    assert_eq!(saved.prompt.chars().count(), 5_000);
     assert_eq!(saved.metadata["history"][0]["prompt"], old.prompt);
     let run = stores
         .reader
@@ -326,7 +347,11 @@ async fn govern(
         ),
     )
     .await;
-    Ok((result, server.await??))
+    let requests = server.await??;
+    for request in &requests {
+        assert_eq!(request["max_tokens"], 16_384);
+    }
+    Ok((result, requests))
 }
 
 fn update(target: &PromptMemory, chars: usize) -> Value {
@@ -340,7 +365,7 @@ fn feedback(requests: &[Value]) -> Value {
     assert_eq!(requests[0]["messages"][1], requests[1]["messages"][1]);
     let feedback: Value =
         serde_json::from_str(requests[1]["messages"][2]["content"].as_str().unwrap()).unwrap();
-    assert_eq!(feedback["card_size_budget"]["hard_max_chars"], 4_500);
+    assert_eq!(feedback["card_size_budget"]["hard_max_chars"], 9_000);
     feedback
 }
 
@@ -385,11 +410,13 @@ async fn oversized_update_retries_with_feedback_and_can_create_the_original_cand
 
 #[tokio::test]
 async fn invalid_updates_retry_and_converge_to_a_complete_compressed_revision() -> Result<()> {
-    // Hard limit, soft-limit growth, and ordinary suspicious shrinkage all
+    // Hard limit, soft-limit growth, and legacy/ordinary suspicious shrinkage all
     // produce actionable feedback rather than escaping the provider retry loop.
     for (old_chars, rejected_chars, corrected_chars) in [
-        (10_000, 5_000, 2_500),
-        (3_600, 4_000, 2_500),
+        (10_000, 9_001, 5_000),
+        (13_031, 3_499, 3_500),
+        (7_000, 7_001, 5_000),
+        (7_200, 8_000, 5_000),
         (2_000, 999, 1_000),
     ] {
         let target = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
@@ -430,7 +457,7 @@ async fn repeated_oversized_updates_fail_without_consuming_sources_or_falling_ba
     let target = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(10_000));
     let candidate = draft(&target, 800);
     let (result, requests) = govern(
-        vec![update(&target, 5_000), update(&target, 5_000)],
+        vec![update(&target, 9_001), update(&target, 9_001)],
         candidate,
         target,
     )
@@ -445,8 +472,8 @@ async fn repeated_oversized_updates_fail_without_consuming_sources_or_falling_ba
 #[tokio::test]
 async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Result<()> {
     let (config, server) = mock_llm(vec![
-        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"旧".repeat(4_501)}),
-        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"新".repeat(2_500)}),
+        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"旧".repeat(9_001)}),
+        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"新".repeat(5_000)}),
     ])
     .await?;
     let (runs, tags) = tagged_pool(3);
@@ -454,6 +481,7 @@ async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Res
         &config,
         &PromptMemoryExtractJobConfig {
             max_attempts: 2,
+            max_tokens: 16_384,
             ..Default::default()
         },
         &runs,
@@ -469,12 +497,16 @@ async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Res
     let Some(PromptMemoryPoolExtraction::Create(candidate)) = result else {
         panic!("create expected");
     };
-    assert_eq!(candidate.prompt.chars().count(), 2_500);
+    assert_eq!(candidate.prompt.chars().count(), 5_000);
     assert_eq!(
         candidate.source_prompt_run_ids,
         runs.iter().map(|r| r.id).collect::<Vec<_>>()
     );
-    let feedback = feedback(&server.await??);
-    assert_eq!(feedback["rejected_body"]["prompt_chars"], 4_501);
+    let requests = server.await??;
+    for request in &requests {
+        assert_eq!(request["max_tokens"], 8_192);
+    }
+    let feedback = feedback(&requests);
+    assert_eq!(feedback["rejected_body"]["prompt_chars"], 9_001);
     Ok(())
 }

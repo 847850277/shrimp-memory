@@ -4,14 +4,15 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub(crate) const PROMPT_MEMORY_TARGET_MIN_CHARS: usize = 500;
-pub(crate) const PROMPT_MEMORY_TARGET_MAX_CHARS: usize = 2_500;
-pub(crate) const PROMPT_MEMORY_SOFT_MAX_CHARS: usize = 3_500;
-// Count Unicode scalar values, not UTF-8 bytes. 4,500 leaves headroom for JSON
-// and explanatory fields with typical mixed Chinese/English output; it is NOT
-// a tokenizer-independent guarantee for 8,192 tokens. Aim for <=2,500 and keep
-// the existing provider token cap/retry handling for unusual token densities.
+pub(crate) const PROMPT_MEMORY_TARGET_MAX_CHARS: usize = 5_000;
+pub(crate) const PROMPT_MEMORY_SOFT_MAX_CHARS: usize = 7_000;
+// Count Unicode scalar values, not UTF-8 bytes or tokens. Stage-2 requests at
+// least PROMPT_MEMORY_DEDUP_MAX_TOKENS (16,384) output tokens; Stage-1 is capped
+// at PROMPT_MEMORY_EXTRACT_MAX_TOKENS (8,192). A 9,000-character body plus JSON
+// and explanatory fields is not guaranteed to fit either token budget. Aim
+// for <=5,000 and retain provider token-limit/retry handling.
 // The same hard limit applies to new cards and complete body replacements.
-pub(crate) const PROMPT_MEMORY_MAX_CHARS: usize = 4_500;
+pub(crate) const PROMPT_MEMORY_MAX_CHARS: usize = 9_000;
 
 /// Oversized legacy cards may compress without the old 50% floor deadlocking.
 /// At/above the soft limit, replacements must not continue growing either.

@@ -43,7 +43,7 @@
 - 不要判断是否和已有记忆重复，不要输出 `merge_prompt_memory_id` 或 `merge_reason`。
 - 如果信息还只是猜测、未确认，或者只适合临时观察，不要生成记忆，改为输出 `skip_reason`。
 - 后台候选池任务一次只能沉淀一个主题簇；如果多个主题同时出现，选择证据最充分、最稳定、未来复用价值最高的一个。
-- 一张 Memory 只承载一个具体子机制、接口契约、策略规则或排障主题，不拼成项目总手册；相关独立卡片由后续 Topic Worker 聚合。正文目标 500～2,500 字、软上限 3,500 字、硬上限 4,500 字，遵守输入 card_size_budget，事实少时不凑字数。
+- 一张 Memory 只承载一个具体子机制、接口契约、策略规则或排障主题，不拼成项目总手册；相关独立卡片由后续 Topic Worker 聚合。正文目标 500～5,000 字、软上限 7,000 字、硬上限 9,000 字，遵守输入 card_size_budget，事实少时不凑字数。
 - 后台候选池任务必须从输入卡片里复制真实的 `selected_card_ids`，不要编造编号。
 - `selected_card_ids` 必须覆盖 3..=8 张不同卡片（遵循输入 min/max_selected_cards），输出前去重并逐项计数。超过上限时选择一个较小但完整的主题簇，正文只依据本次选中的卡片；证据不足则输出 `skip_reason`。
 - `selected_card_ids` 只用于服务端绑定来源，禁止在 `title`、`prompt`、`rationale`、`remark` 里写“卡片 1”“卡片 1-3”“Card 2”“digest_cards”“selected_card_ids”等临时输入编号或字段名。

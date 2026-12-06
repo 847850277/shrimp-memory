@@ -57,7 +57,7 @@ pub(super) fn build_dedup_user_prompt(
         "card_size_budget": card_size_budget(),
         "two_layer_boundary": "一张 Memory 只承载一个具体子机制、接口契约、策略规则或排障主题；真正不同的子模块、独立故障域或长期并存且互不替代的环境方案可 create 兄弟卡，由后续独立 Topic Worker 聚合到业务大域。不要把整个项目写成一张总手册。",
         "decision_rules": {
-            "update_memory": "同一对象、接口、流程或脚本的方案替换、状态推进、参数调整、版本适配及步骤/细节补充，在未超篇幅预算（< 3,500 字或可精炼容纳）时优先 update_memory。先精炼过时旧细节、合并重复，再返回完整正文，禁止纯增量拼接。达到软上限的旧卡不得继续变长；历史巨卡允许压缩，遵守输入的 update_min_chars/update_max_chars。",
+            "update_memory": "同一对象、接口、流程或脚本的方案替换、状态推进、参数调整、版本适配及步骤/细节补充，在未超篇幅预算（< 7,000 字或可精炼容纳）时优先 update_memory。先精炼过时旧细节、合并重复，再返回完整正文，禁止纯增量拼接。达到软上限的旧卡不得继续变长；历史巨卡允许压缩，遵守输入的 update_min_chars/update_max_chars。",
             "merge": "同项目的旧卡片已完整覆盖全部事实，仅追加重复确认证据。",
             "create": "没有相近旧卡时可新建；存在相近旧卡时，reason 必须写明最接近旧卡的 ID，以及为何无法在预算内精炼融合。此时仅当真正属于不同子模块/独立故障域，或旧卡 oversized=true 且候选有独立复用边界，或不同环境方案长期并存互不替代时才 create，并说明具体边界。同一具体机制的直接更新仍应精炼后 update_memory，不因字数多而复制同义卡。create 使用输入候选正文，不复制旧巨卡。",
             "reject": "临时噪声或无长期价值。"
