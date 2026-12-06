@@ -17,7 +17,10 @@ use uuid::Uuid;
 
 use crate::{
     config::{LlmDigestConfig, PromptMemoryExtractJobConfig, PromptRunDigestConfig},
-    domain::{PromptMemory, PromptMemoryCandidate, PromptRun, PromptRunTag},
+    domain::{
+        validate_prompt_memory_size, PromptMemory, PromptMemoryCandidate, PromptMemorySizeError,
+        PromptRun, PromptRunTag,
+    },
 };
 
 use super::llm_client::{
@@ -33,6 +36,7 @@ use parser::{
 };
 use prompt_builder::{
     build_dedup_user_prompt, build_lifecycle_user_prompt, build_pool_user_prompt,
+    build_size_feedback,
 };
 use text::{load_system_prompt, normalize_scope_key_segment};
 #[cfg(test)]
@@ -199,6 +203,7 @@ async fn extract_pool_with_llm_using_prompt(
     let mut last_error = None;
     let max_attempts = llm_provider_attempts(job_config.max_attempts);
     let mut oversized_selection = false;
+    let mut size_feedback = None;
 
     // provider 网关偶发 504/空响应时重试；全部失败则不上写，防止坏结果污染 prompt_memories。
     for attempt in 1..=max_attempts {
@@ -213,6 +218,9 @@ async fn extract_pool_with_llm_using_prompt(
                 "min_selected_cards": min_selected_runs,
                 "max_selected_cards": max_selected_runs,
             }).to_string()));
+        }
+        if let Some(feedback) = &size_feedback {
+            messages.push(ChatMessage::user(feedback));
         }
         let request = ChatCompletionRequest::with_max_tokens(config, messages, max_tokens);
         info!(
@@ -268,6 +276,9 @@ async fn extract_pool_with_llm_using_prompt(
             Ok(other) => return Ok(Some(other)),
             Err(error) => {
                 oversized_selection |= error.to_string().contains("exceeds maximum");
+                if let Some(size_error) = error.downcast_ref::<PromptMemorySizeError>() {
+                    size_feedback = Some(build_size_feedback(size_error, false));
+                }
                 let non_retryable = is_non_retryable_llm_error(&error);
                 let rate_limited = is_rate_limited_llm_error(&error);
                 warn!(
@@ -305,9 +316,29 @@ async fn dedupe_candidate_with_llm(
     client: &reqwest::Client,
     url: &str,
     candidate: PromptMemoryCandidate,
-
     existing_prompt_memories: &[PromptMemory],
     job_config: &PromptMemoryExtractJobConfig,
+) -> Result<Option<PromptMemoryPoolExtraction>> {
+    dedupe_candidate_with_llm_using_prompt(
+        config,
+        client,
+        url,
+        candidate,
+        existing_prompt_memories,
+        job_config,
+        None,
+    )
+    .await
+}
+
+async fn dedupe_candidate_with_llm_using_prompt(
+    config: &LlmDigestConfig,
+    client: &reqwest::Client,
+    url: &str,
+    candidate: PromptMemoryCandidate,
+    existing_prompt_memories: &[PromptMemory],
+    job_config: &PromptMemoryExtractJobConfig,
+    system_prompt_override: Option<String>,
 ) -> Result<Option<PromptMemoryPoolExtraction>> {
     let similar_prompt_memories = similar_existing_prompt_memories(
         &candidate,
@@ -315,6 +346,7 @@ async fn dedupe_candidate_with_llm(
         PROMPT_MEMORY_DEDUP_EXISTING_LIMIT,
     );
     if similar_prompt_memories.is_empty() {
+        validate_prompt_memory_size(&candidate.prompt, None)?;
         info!(
             prompt_memory_candidate_id = %candidate.id,
             title = %candidate.title,
@@ -323,24 +355,26 @@ async fn dedupe_candidate_with_llm(
         return Ok(Some(PromptMemoryPoolExtraction::Create(candidate)));
     }
 
-    let system_prompt = load_system_prompt(PROMPT_MEMORY_DEDUP_PROMPT_PATH)?;
+    let system_prompt = match system_prompt_override {
+        Some(prompt) => prompt,
+        None => load_system_prompt(PROMPT_MEMORY_DEDUP_PROMPT_PATH)?,
+    };
     let max_tokens = job_config.max_tokens.max(PROMPT_MEMORY_DEDUP_MAX_TOKENS);
-    let request = ChatCompletionRequest::with_max_tokens(
-        config,
-        vec![
-            ChatMessage::system(system_prompt),
-            ChatMessage::user(build_dedup_user_prompt(
-                &candidate,
-                &similar_prompt_memories,
-            )),
-        ],
-        max_tokens,
-    );
+    let user_prompt = build_dedup_user_prompt(&candidate, &similar_prompt_memories);
     let mut last_error = None;
+    let mut size_feedback = None;
     let max_attempts = llm_provider_attempts(job_config.max_attempts);
 
     // 治理失败保留未消费的来源供任务重试，不把失败变成额外的新卡片。
     for attempt in 1..=max_attempts {
+        let mut messages = vec![
+            ChatMessage::system(system_prompt.clone()),
+            ChatMessage::user(user_prompt.clone()),
+        ];
+        if let Some(feedback) = &size_feedback {
+            messages.push(ChatMessage::user(feedback));
+        }
+        let request = ChatCompletionRequest::with_max_tokens(config, messages, max_tokens);
         info!(
             attempt,
             max_attempts,
@@ -363,17 +397,23 @@ async fn dedupe_candidate_with_llm(
             None,
         )
         .await
-        .and_then(|content| parse_prompt_memory_dedup_response(&content));
+        .and_then(|content| parse_prompt_memory_dedup_response(&content))
+        // Validation belongs inside the retry loop, before any result is persisted.
+        // Each attempt starts from the original candidate, never a rejected body.
+        .and_then(|decision| {
+            build_pool_extraction_from_dedup_response(
+                candidate.clone(),
+                &similar_prompt_memories,
+                decision,
+            )
+        });
 
         match result {
-            Ok(decision) => {
-                return build_pool_extraction_from_dedup_response(
-                    candidate,
-                    &similar_prompt_memories,
-                    decision,
-                );
-            }
+            Ok(extraction) => return Ok(extraction),
             Err(error) => {
+                if let Some(size_error) = error.downcast_ref::<PromptMemorySizeError>() {
+                    size_feedback = Some(build_size_feedback(size_error, true));
+                }
                 let non_retryable = is_non_retryable_llm_error(&error);
                 let rate_limited = is_rate_limited_llm_error(&error);
                 warn!(
@@ -559,6 +599,7 @@ fn build_pool_extraction_from_llm_response(
     let prompt = memory
         .prompt
         .context("prompt memory pool content must not be empty")?;
+    validate_prompt_memory_size(&prompt, None)?;
 
     let selected_run_id_set = selected_run_ids.iter().copied().collect::<HashSet<_>>();
     // 如果 LLM 没返回 tag_id，就按选中的 run 自动绑定全部 active tags；
@@ -646,7 +687,10 @@ fn build_pool_extraction_from_dedup_response(
         action, target=?decision.target_prompt_memory_id.or(decision.merge_prompt_memory_id),
         reason=?reason, "prompt memory governance decision selected");
     let extraction = match action {
-        "create" => PromptMemoryPoolExtraction::Create(candidate),
+        "create" => {
+            validate_prompt_memory_size(&candidate.prompt, None)?;
+            PromptMemoryPoolExtraction::Create(candidate)
+        }
         "reject" | "skip" => PromptMemoryPoolExtraction::Skip(PromptMemorySkipCandidate { reason }),
         action @ ("merge" | "update_memory") => {
             let id = decision
@@ -847,6 +891,7 @@ pub(super) fn extract_test_selection(
 #[cfg(test)]
 mod tests {
     mod project_boundaries;
+    mod size_guards;
     use super::*;
 
     #[test]

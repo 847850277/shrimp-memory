@@ -32,8 +32,9 @@ use crate::{
     },
     domain::{
         deterministic_memory_topic_id, deterministic_prompt_memory_source_id,
-        normalize_source_relation_role, MemoryTopic, PromptMemory, PromptMemoryCandidate,
-        PromptMemoryExtractJob, PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
+        normalize_source_relation_role, validate_prompt_memory_size, MemoryTopic, PromptMemory,
+        PromptMemoryCandidate, PromptMemoryExtractJob, PromptMemorySource, PromptRun,
+        PromptRunDigestJob, PromptRunTag,
     },
     logging::service as service_log,
     storage::{PromptRunInsertOutcome, PromptRunPoolRef, TimelineWriteStore},
@@ -118,6 +119,8 @@ impl MemoryService {
     ) -> Result<PromptMemory> {
         service_log::prompt_memory_save_started(prompt_memory.id, &prompt_memory.scope_key);
         validate_prompt_memory(&prompt_memory)?;
+        // Persist exactly the body measured by the shared character guard.
+        prompt_memory.prompt = prompt_memory.prompt.trim().to_owned();
         prompt_memory.topic_id = self
             .timeline_store
             .insert_prompt_memory(&prompt_memory)
@@ -2056,6 +2059,7 @@ fn validate_prompt_memory(prompt_memory: &PromptMemory) -> Result<()> {
         !prompt_memory.prompt.trim().is_empty(),
         "prompt must not be empty"
     );
+    validate_prompt_memory_size(&prompt_memory.prompt, None)?;
     Ok(())
 }
 
@@ -2933,6 +2937,32 @@ mod tests {
 
         let state = timeline_store.state.lock().unwrap();
         assert_eq!(state.prompt_memories, 1);
+    }
+
+    #[tokio::test]
+    async fn save_prompt_memory_enforces_the_same_hard_limit_before_writing() {
+        let timeline_store = Arc::new(RecordingTimelineStore::default());
+        let service = MemoryService::new(timeline_store.clone());
+        let limit = crate::domain::PROMPT_MEMORY_MAX_CHARS;
+        let valid = sample_prompt_memory(
+            Uuid::new_v4(),
+            "scope-size",
+            "Single mechanism",
+            &format!(" \n{} \n", "字".repeat(limit)),
+        );
+        let saved = service.save_prompt_memory(valid).await.unwrap();
+        assert_eq!(saved.prompt.chars().count(), limit);
+        let oversized = sample_prompt_memory(
+            Uuid::new_v4(),
+            "scope-size",
+            "Single mechanism",
+            &"字".repeat(limit + 1),
+        );
+        let error = service.save_prompt_memory(oversized).await.unwrap_err();
+        assert!(error
+            .downcast_ref::<crate::domain::PromptMemorySizeError>()
+            .is_some());
+        assert_eq!(timeline_store.state.lock().unwrap().prompt_memories, 1);
     }
 
     #[tokio::test]

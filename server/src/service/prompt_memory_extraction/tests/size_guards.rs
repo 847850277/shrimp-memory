@@ -1,0 +1,401 @@
+use super::*;
+use crate::domain::{PROMPT_MEMORY_MAX_CHARS, PROMPT_MEMORY_SOFT_MAX_CHARS};
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+fn draft(target: &PromptMemory, chars: usize) -> PromptMemoryCandidate {
+    let (runs, tags) = tagged_pool(3);
+    let PromptMemoryPoolExtraction::Create(mut candidate) = extract_test_selection(
+        &runs,
+        &tags,
+        json!({"selected_card_ids":[1,2,3],"title":target.title,"prompt":"新".repeat(chars)}),
+    )
+    .unwrap() else {
+        panic!("candidate expected");
+    };
+    candidate.project = target.project.clone();
+    candidate.scope_key = target.scope_key.clone();
+    candidate
+}
+
+#[test]
+fn normal_cards_keep_the_fifty_percent_shrinkage_guard_in_unicode_chars() {
+    for old_chars in [1, 999, 2_000, PROMPT_MEMORY_SOFT_MAX_CHARS] {
+        let old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
+        let mut candidate = draft(&old, old_chars.div_ceil(2));
+        let next = old.next_revision(Some(&candidate)).unwrap();
+        assert_eq!(next.prompt.chars().count(), old_chars.div_ceil(2));
+        candidate.prompt.pop();
+        assert!(old.next_revision(Some(&candidate)).is_err());
+    }
+}
+
+#[test]
+fn legacy_giant_cards_can_compress_without_losing_audit_or_curation() {
+    for old_chars in [3_501, 6_833, 10_000, 13_031] {
+        let mut old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
+        old.topic_id = Some(Uuid::new_v4());
+        old.rationale = Some("保留用途".into());
+        old.remark = Some("保留边界".into());
+        for new_chars in [1_750, 2_500, 3_500, 4_000, PROMPT_MEMORY_MAX_CHARS] {
+            if new_chars > old_chars {
+                continue;
+            }
+            let candidate = draft(&old, new_chars);
+            let next = old.next_revision(Some(&candidate)).unwrap();
+            assert_eq!(next.prompt.chars().count(), new_chars);
+            assert_eq!(next.metadata["history"][0]["prompt"], old.prompt);
+            assert_eq!(next.id, old.id);
+            assert_eq!(next.topic_id, old.topic_id);
+            assert_eq!(next.revision_no, old.revision_no + 1);
+            assert_eq!(next.rationale, old.rationale);
+            assert_eq!(next.remark, old.remark);
+        }
+        let too_short = draft(&old, 1_749);
+        assert!(old.next_revision(Some(&too_short)).is_err());
+        // Confirmations can still append evidence without rewriting a legacy body.
+        let merged = old.next_revision(None).unwrap();
+        assert_eq!(merged.prompt, old.prompt);
+        assert_eq!(merged.metadata, old.metadata);
+    }
+}
+
+#[test]
+fn hard_limit_and_oversized_growth_are_rejected_before_revision() {
+    for (old_chars, new_chars) in [
+        (2_000, 4_501),
+        (3_500, 3_501),
+        (4_000, 4_001),
+        (10_000, 10_001),
+    ] {
+        let old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
+        let mut candidate = draft(&old, 2_500);
+        candidate.prompt = "新".repeat(new_chars);
+        let error = old.next_revision(Some(&candidate)).unwrap_err();
+        let size = error.downcast_ref::<PromptMemorySizeError>().unwrap();
+        assert_eq!(size.old_chars, Some(old_chars));
+        assert_eq!(size.prompt_chars, new_chars);
+        assert!(new_chars > size.max_chars);
+    }
+}
+
+#[test]
+fn prompt_budget_and_per_card_limits_match_validation_without_truncating_legacy_input() {
+    let small = build_test_memory(Uuid::new_v4(), "小卡", "abc中文");
+    let near = build_test_memory(Uuid::new_v4(), "软上限", &"旧".repeat(3_500));
+    let giant = build_test_memory(Uuid::new_v4(), "历史巨卡", &"旧".repeat(10_000));
+    let input: Value = serde_json::from_str(&build_dedup_user_prompt(
+        &draft(&small, 500),
+        &[small, near, giant.clone()],
+    ))
+    .unwrap();
+    let budget = &input["card_size_budget"];
+    assert_eq!(budget["target_min_chars"], 500);
+    assert_eq!(budget["target_max_chars"], 2_500);
+    assert_eq!(budget["soft_max_chars"], 3_500);
+    assert_eq!(budget["hard_max_chars"], 4_500);
+    let cards = &input["similar_existing_prompt_memories"];
+    assert_eq!(cards[0]["prompt_chars"], 5);
+    assert_eq!(cards[0]["oversized"], false);
+    assert_eq!(cards[0]["update_min_chars"], 3);
+    assert_eq!(cards[1]["oversized"], true);
+    assert_eq!(cards[1]["update_max_chars"], 3_500);
+    assert_eq!(cards[2]["prompt_chars"], 10_000);
+    assert_eq!(cards[2]["oversized"], true);
+    assert_eq!(cards[2]["update_min_chars"], 1_750);
+    assert_eq!(cards[2]["update_max_chars"], 4_500);
+    assert_eq!(cards[2]["prompt"], giant.prompt);
+    assert_eq!(input["candidate_prompt_memory"]["prompt_chars"], 500);
+}
+
+#[tokio::test]
+async fn sqlite_rechecks_size_before_consuming_runs_and_preserves_legacy_history() -> Result<()> {
+    use crate::{
+        config::{SqliteConfig, StorageConfig},
+        storage::{build_timeline_stores, PromptRunReadQuery, TimelineReadStoreExt},
+    };
+    let stores = build_timeline_stores(&StorageConfig::Sqlite(SqliteConfig {
+        path: ":memory:".into(),
+    }))
+    .await?;
+    stores.writer.bootstrap().await?;
+    // Raw storage insertion simulates an existing legacy card, not a new API write.
+    let old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(10_000));
+    stores.writer.insert_prompt_memory(&old).await?;
+    let (runs, _) = tagged_pool(3);
+    stores.writer.insert_prompt_run(&runs[0]).await?;
+    let mut candidate = draft(&old, 2_500);
+    candidate.prompt = "新".repeat(4_501);
+    assert!(stores
+        .writer
+        .update_prompt_memory_in_place(&old, Some(&candidate), &[runs[0].id], &[],)
+        .await
+        .is_err());
+    let unchanged = stores.writer.get_prompt_memory(old.id).await?.unwrap();
+    assert_eq!(unchanged.revision_no, old.revision_no);
+    assert_eq!(unchanged.prompt, old.prompt);
+    let run = stores
+        .reader
+        .fetch(PromptRunReadQuery::by_id(runs[0].id.to_string()))
+        .await?
+        .pop()
+        .unwrap();
+    assert!(run.memory_extracted_at.is_none());
+    assert!(run.prompt_memory_id.is_none());
+
+    candidate.prompt = "新".repeat(2_500);
+    let saved = stores
+        .writer
+        .update_prompt_memory_in_place(&old, Some(&candidate), &[runs[0].id], &[])
+        .await?;
+    assert_eq!(saved.revision_no, old.revision_no + 1);
+    assert_eq!(saved.prompt.chars().count(), 2_500);
+    assert_eq!(saved.metadata["history"][0]["prompt"], old.prompt);
+    let run = stores
+        .reader
+        .fetch(PromptRunReadQuery::by_id(runs[0].id.to_string()))
+        .await?
+        .pop()
+        .unwrap();
+    assert!(run.memory_extracted_at.is_some());
+    assert_eq!(run.prompt_memory_id, Some(old.id));
+    Ok(())
+}
+
+// Real local HTTP responses exercise parsing, validation and request feedback
+// together, including the original source IDs retained across failed attempts.
+async fn mock_llm(
+    responses: Vec<Value>,
+) -> Result<(LlmDigestConfig, tokio::task::JoinHandle<Result<Vec<Value>>>)> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let address = listener.local_addr()?;
+    let server = tokio::spawn(async move {
+        let mut requests = Vec::new();
+        for response in responses {
+            let (mut socket, _) =
+                tokio::time::timeout(Duration::from_secs(120), listener.accept()).await??;
+            let mut bytes = Vec::new();
+            loop {
+                let mut chunk = [0u8; 4096];
+                let n = tokio::time::timeout(Duration::from_secs(120), socket.read(&mut chunk))
+                    .await??;
+                ensure!(n > 0, "incomplete HTTP request");
+                bytes.extend_from_slice(&chunk[..n]);
+                if let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let length = std::str::from_utf8(&bytes[..split])?
+                        .lines()
+                        .filter_map(|line| line.split_once(':'))
+                        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
+                        .context("request length")?
+                        .1
+                        .trim()
+                        .parse::<usize>()?;
+                    if bytes.len() >= split + 4 + length {
+                        requests.push(serde_json::from_slice(
+                            &bytes[split + 4..split + 4 + length],
+                        )?);
+                        break;
+                    }
+                }
+            }
+            let body =
+                json!({"choices":[{"message":{"content":response.to_string()}}]}).to_string();
+            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await?;
+        }
+        Ok(requests)
+    });
+    Ok((
+        LlmDigestConfig {
+            provider: LlmProvider::OpenAi,
+            api_key: String::new(),
+            base_url: format!("http://{address}/v1"),
+            model: "memory-size-retry-test".into(),
+            max_tokens: 8192,
+            temperature: 0.1,
+            timeout_seconds: 5,
+            log_mode: PromptRunLogMode::Compact,
+            request_limits: Default::default(),
+        },
+        server,
+    ))
+}
+
+async fn govern(
+    responses: Vec<Value>,
+    candidate: PromptMemoryCandidate,
+    target: PromptMemory,
+) -> Result<(Result<Option<PromptMemoryPoolExtraction>>, Vec<Value>)> {
+    let (config, server) = mock_llm(responses).await?;
+    let client = reqwest::Client::builder().no_proxy().build()?;
+    let job = PromptMemoryExtractJobConfig {
+        max_attempts: 2,
+        ..Default::default()
+    };
+    let result = dedupe_candidate_with_llm_using_prompt(
+        &config,
+        &client,
+        &config.chat_completions_url()?,
+        candidate,
+        &[target],
+        &job,
+        Some(
+            include_str!(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../prompts/prompt_memory_dedup.md"
+            ))
+            .into(),
+        ),
+    )
+    .await;
+    Ok((result, server.await??))
+}
+
+fn update(target: &PromptMemory, chars: usize) -> Value {
+    json!({"decision":"update_memory","target_prompt_memory_id":target.id,"title":target.title,"prompt":"新".repeat(chars)})
+}
+
+fn feedback(requests: &[Value]) -> Value {
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(requests[1]["messages"].as_array().unwrap().len(), 3);
+    assert_eq!(requests[0]["messages"][1], requests[1]["messages"][1]);
+    let feedback: Value =
+        serde_json::from_str(requests[1]["messages"][2]["content"].as_str().unwrap()).unwrap();
+    assert_eq!(feedback["card_size_budget"]["hard_max_chars"], 4_500);
+    feedback
+}
+
+#[tokio::test]
+async fn oversized_update_retries_with_feedback_and_can_create_the_original_candidate() -> Result<()>
+{
+    let target = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(10_000));
+    let candidate = draft(&target, 800);
+    let (result, requests) = govern(
+        vec![
+            update(&target, 10_001),
+            json!({"decision":"create","reason":"独立排障主题"}),
+        ],
+        candidate.clone(),
+        target,
+    )
+    .await?;
+    let Some(PromptMemoryPoolExtraction::Create(created)) = result? else {
+        panic!("create expected");
+    };
+    assert_eq!(created.id, candidate.id);
+    assert_eq!(created.prompt, candidate.prompt);
+    assert_eq!(
+        created.source_prompt_run_ids,
+        candidate.source_prompt_run_ids
+    );
+    assert_eq!(
+        created.source_prompt_run_tag_ids,
+        candidate.source_prompt_run_tag_ids
+    );
+    let feedback = feedback(&requests);
+    assert_eq!(feedback["rejected_body"]["prompt_chars"], 10_001);
+    assert_eq!(feedback["rejected_body"]["old_chars"], 10_000);
+    for choice in ["create", "update_memory", "merge"] {
+        assert!(feedback["memory_size_feedback"]
+            .as_str()
+            .unwrap()
+            .contains(choice));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn invalid_updates_retry_and_converge_to_a_complete_compressed_revision() -> Result<()> {
+    // Hard limit, soft-limit growth, and ordinary suspicious shrinkage all
+    // produce actionable feedback rather than escaping the provider retry loop.
+    for (old_chars, rejected_chars, corrected_chars) in [
+        (10_000, 5_000, 2_500),
+        (3_600, 4_000, 2_500),
+        (2_000, 999, 1_000),
+    ] {
+        let target = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
+        let candidate = draft(&target, 800);
+        let (result, requests) = govern(
+            vec![
+                update(&target, rejected_chars),
+                update(&target, corrected_chars),
+            ],
+            candidate.clone(),
+            target.clone(),
+        )
+        .await?;
+        let Some(PromptMemoryPoolExtraction::UpdateMemory(updated)) = result? else {
+            panic!("update expected");
+        };
+        assert_eq!(updated.target_prompt_memory_id, target.id);
+        assert_eq!(updated.expected_revision_no, target.revision_no);
+        assert_eq!(updated.candidate.prompt.chars().count(), corrected_chars);
+        assert_eq!(
+            updated.candidate.source_prompt_run_ids,
+            candidate.source_prompt_run_ids
+        );
+        assert_eq!(
+            updated.candidate.source_prompt_run_tag_ids,
+            candidate.source_prompt_run_tag_ids
+        );
+        assert!(target.next_revision(Some(&updated.candidate)).is_ok());
+        let feedback = feedback(&requests);
+        assert_eq!(feedback["rejected_body"]["prompt_chars"], rejected_chars);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn repeated_oversized_updates_fail_without_consuming_sources_or_falling_back_to_create(
+) -> Result<()> {
+    let target = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(10_000));
+    let candidate = draft(&target, 800);
+    let (result, requests) = govern(
+        vec![update(&target, 5_000), update(&target, 5_000)],
+        candidate,
+        target,
+    )
+    .await?;
+    let error = result.unwrap_err();
+    assert!(error.to_string().contains("sources retained for retry"));
+    assert!(error.downcast_ref::<PromptMemorySizeError>().is_some());
+    feedback(&requests);
+    Ok(())
+}
+
+#[tokio::test]
+async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Result<()> {
+    let (config, server) = mock_llm(vec![
+        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"旧".repeat(4_501)}),
+        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"新".repeat(2_500)}),
+    ])
+    .await?;
+    let (runs, tags) = tagged_pool(3);
+    let result = extract_pool_with_llm_using_prompt(
+        &config,
+        &PromptMemoryExtractJobConfig {
+            max_attempts: 2,
+            ..Default::default()
+        },
+        &runs,
+        &tags,
+        &[],
+        include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../prompts/prompt_memory_extract.md"
+        ))
+        .into(),
+    )
+    .await?;
+    let Some(PromptMemoryPoolExtraction::Create(candidate)) = result else {
+        panic!("create expected");
+    };
+    assert_eq!(candidate.prompt.chars().count(), 2_500);
+    assert_eq!(
+        candidate.source_prompt_run_ids,
+        runs.iter().map(|r| r.id).collect::<Vec<_>>()
+    );
+    let feedback = feedback(&server.await??);
+    assert_eq!(feedback["rejected_body"]["prompt_chars"], 4_501);
+    Ok(())
+}

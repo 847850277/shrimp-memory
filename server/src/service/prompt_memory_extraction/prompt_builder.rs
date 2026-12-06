@@ -2,7 +2,11 @@ use std::collections::HashSet;
 
 use serde_json::json;
 
-use crate::domain::{PromptMemory, PromptMemoryCandidate, PromptRun, PromptRunTag};
+use crate::domain::{
+    prompt_memory_revision_size_limits, PromptMemory, PromptMemoryCandidate, PromptMemorySizeError,
+    PromptRun, PromptRunTag, PROMPT_MEMORY_MAX_CHARS, PROMPT_MEMORY_SOFT_MAX_CHARS,
+    PROMPT_MEMORY_TARGET_MAX_CHARS, PROMPT_MEMORY_TARGET_MIN_CHARS,
+};
 
 use super::text::compact_text;
 
@@ -32,6 +36,7 @@ pub(super) fn build_pool_user_prompt(
             "write_status": "active",
             "scope_key_max_chars": super::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS
         },
+        "card_size_budget": card_size_budget(),
         "digest_cards": digest_cards_for_prompt_runs(prompt_runs),
     })
     .to_string()
@@ -49,14 +54,39 @@ pub(super) fn build_dedup_user_prompt(
             existing_prompt_memories,
         ),
         "allowed_decisions": ["update_memory", "merge", "create", "reject"],
+        "card_size_budget": card_size_budget(),
+        "two_layer_boundary": "一张 Memory 只承载一个具体子机制、接口契约、策略规则或排障主题；跨子模块、可独立复用的分支应 create 兄弟卡，由后续独立 Topic Worker 聚合到业务大域。不要把整个项目写成一张总手册。",
         "decision_rules": {
-            "update_memory": "同项目的同一功能、模块或机制有演进、调参、替换、验证推进或细节补充时优先原地更新。返回融合仍有效背景、路径、参数、步骤与新变化的完整卡片；被替代旧方案用一句话交代。",
+            "update_memory": "仅同一具体子机制或规则的直接演进、调参、替换、状态推进才更新。先精炼过时旧细节、合并重复，再返回完整正文，禁止纯增量拼接。达到软上限的旧卡不得继续变长；历史巨卡允许压缩，遵守输入的 update_min_chars/update_max_chars。",
             "merge": "同项目的旧卡片已完整覆盖全部事实，仅追加重复确认证据。",
-            "create": "仅无对应旧卡片、完全独立子问题或互不替代的不同环境方案长期并存时新建，reason 说明具体独立边界。更具体或更新的同一机制应 update_memory。",
+            "create": "无同一具体机制旧卡、跨子模块、可独立复用的分支或排障主题时新建兄弟卡，reason 说明独立边界。尤其旧卡 oversized=true 且候选有独立复用边界时优先 create；同项目或功能相关不意味着应合成一张卡。create 使用输入候选正文，不复制旧巨卡。",
             "reject": "临时噪声或无长期价值。"
         },
     })
     .to_string()
+}
+
+fn card_size_budget() -> serde_json::Value {
+    json!({
+        "unit": "Unicode characters (not UTF-8 bytes or tokens)",
+        "target_min_chars": PROMPT_MEMORY_TARGET_MIN_CHARS,
+        "target_max_chars": PROMPT_MEMORY_TARGET_MAX_CHARS,
+        "soft_max_chars": PROMPT_MEMORY_SOFT_MAX_CHARS,
+        "hard_max_chars": PROMPT_MEMORY_MAX_CHARS,
+        "guidance": "目标范围不是凑字数要求；保留有效配置、参数、公式与适用条件，压缩重复和过时步骤。软上限用于拆分与精炼，硬上限禁止突破。",
+    })
+}
+
+pub(super) fn build_size_feedback(error: &PromptMemorySizeError, governance: bool) -> String {
+    json!({
+        "memory_size_feedback": if governance {
+            "上一轮正文违反篇幅护栏，结果未入库、来源未消费。请重新决策：候选是可独立复用的子机制/分支/排障主题时 create 独立子卡（使用候选正文）；同一机制则精炼完整 update_memory，保留有效事实并压缩过时/重复细节，严格满足目标卡的 update_min_chars/update_max_chars；旧卡已完全覆盖候选时才 merge。不得继续扩写超大旧卡，也不能仅返回增量。"
+        } else {
+            "上一轮候选正文违反篇幅护栏，结果未入库、来源未消费。请重新选择一个具体子机制的完整主题簇并重新生成正文，遵守 card_size_budget；不要截断正文或只裁剪来源 ID。"
+        },
+        "rejected_body": error,
+        "card_size_budget": card_size_budget(),
+    }).to_string()
 }
 
 pub(super) fn build_lifecycle_user_prompt(
@@ -99,6 +129,9 @@ pub(super) fn existing_prompt_memory_cards(
     prompt_memories
         .iter()
         .map(|prompt_memory| {
+            let prompt_chars = prompt_memory.prompt.chars().count();
+            let (update_min_chars, update_max_chars) =
+                prompt_memory_revision_size_limits(prompt_chars);
             json!({
                 "id": prompt_memory.id,
                 "scope_key": prompt_memory.scope_key.as_str(),
@@ -108,6 +141,10 @@ pub(super) fn existing_prompt_memory_cards(
                 "revision_no": prompt_memory.revision_no,
                 "title": prompt_memory.title.as_str(),
                 "prompt": prompt_memory.prompt.as_str(),
+                "prompt_chars": prompt_chars,
+                "oversized": prompt_chars >= PROMPT_MEMORY_SOFT_MAX_CHARS,
+                "update_min_chars": update_min_chars,
+                "update_max_chars": update_max_chars,
                 "rationale": prompt_memory.rationale.as_deref(),
                 "remark": prompt_memory.remark.as_deref(),
             })
@@ -121,6 +158,7 @@ fn prompt_memory_candidate_card(candidate: &PromptMemoryCandidate) -> serde_json
         "project": candidate.project.as_deref(),
         "title": candidate.title.as_str(),
         "prompt": candidate.prompt.as_str(),
+        "prompt_chars": candidate.prompt.trim().chars().count(),
         "rationale": candidate.rationale.as_deref(),
         "remark": candidate.remark.as_deref(),
         "source_prompt_run_count": candidate.source_prompt_run_ids.len(),
