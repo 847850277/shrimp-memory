@@ -178,6 +178,12 @@ pub(crate) struct PromptRunRowModel {
     request_text: String,
     response_text: Option<String>,
     response_summary: Option<String>,
+    // Preserve SQL NULL separately from an actual empty string: the MySQL
+    // driver decodes nullable text as empty bytes. Only recall selects these.
+    #[serde(default)]
+    recall_response_text_is_null: u64,
+    #[serde(default)]
+    recall_response_summary_is_null: u64,
     feedback: Option<String>,
     outcome: Option<String>,
     duration_seconds: Option<Decimal>,
@@ -230,8 +236,16 @@ impl PromptRunRowModel {
             session_id: self.session_id,
             project: self.project,
             request_text: self.request_text,
-            response_text: self.response_text,
-            response_summary: self.response_summary,
+            response_text: if self.recall_response_text_is_null != 0 {
+                None
+            } else {
+                self.response_text
+            },
+            response_summary: if self.recall_response_summary_is_null != 0 {
+                None
+            } else {
+                self.response_summary
+            },
             feedback: self.feedback,
             outcome: self.outcome,
             duration_seconds: self.duration_seconds.map(|value| value.0),

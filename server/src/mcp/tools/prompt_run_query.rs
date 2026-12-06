@@ -14,9 +14,9 @@ use crate::{
     },
     mcp::protocol::{CallToolResult, ToolDefinition},
     storage::{
-        query::RecallMemoryQuery, MemoryTopicReadQuery, PromptMemoryReadQuery,
-        PromptMemorySourceReadQuery, PromptRunReadQuery, PromptRunTagReadQuery,
-        TimelineReadStoreExt, PROMPT_RUN_ORDER_LATEST,
+        query::{RecallMemoryQuery, RecallRunQuery, RecallTopicMemoryQuery},
+        MemoryTopicReadQuery, PromptMemoryReadQuery, PromptMemorySourceReadQuery,
+        PromptRunReadQuery, PromptRunTagReadQuery, TimelineReadStoreExt, PROMPT_RUN_ORDER_LATEST,
     },
     web::AppState,
 };
@@ -451,7 +451,7 @@ async fn fetch_project_prompt_runs_page(
         let page = state
             .timeline_reader
             .as_ref()
-            .fetch(PromptRunReadQuery {
+            .fetch(RecallRunQuery(PromptRunReadQuery {
                 ids: Vec::new(),
                 id: None,
                 prompt_memory_id: request.prompt_memory_id.map(|value| value.to_string()),
@@ -463,7 +463,7 @@ async fn fetch_project_prompt_runs_page(
                 before_id: before_id.clone(),
                 order: PROMPT_RUN_ORDER_LATEST.to_string(),
                 limit: page_limit,
-            })
+            }))
             .await?;
 
         let Some(last_prompt_run) = page.last() else {
@@ -555,7 +555,7 @@ impl McpTool for GetCurrentProjectContextTool {
         let mut prompt_runs = state
             .timeline_reader
             .as_ref()
-            .fetch(PromptRunReadQuery {
+            .fetch(RecallRunQuery(PromptRunReadQuery {
                 ids: Vec::new(),
                 id: None,
                 prompt_memory_id: None,
@@ -567,15 +567,21 @@ impl McpTool for GetCurrentProjectContextTool {
                 before_id: None,
                 order: PROMPT_RUN_ORDER_LATEST.to_string(),
                 limit: context_limit,
-            })
+            }))
             .await?;
         prompt_runs.sort_by(|left, right| right.created_at.cmp(&left.created_at));
 
         // 当前 prompt memory 直接取最近窗口里最先出现的关联记录。
         // 这个策略很朴素，但足够稳定，也能和现在的 cwd 绑定方式对齐。
         let current_prompt_memory = match prompt_runs.iter().find_map(|run| run.prompt_memory_id) {
-            Some(prompt_memory_id) => fetch_prompt_memory(state.clone(), prompt_memory_id)
+            Some(prompt_memory_id) => state
+                .timeline_reader
+                .fetch(RecallTopicMemoryQuery(PromptMemoryReadQuery::by_id(
+                    prompt_memory_id.to_string(),
+                )))
                 .await?
+                .into_iter()
+                .next()
                 .map(|prompt_memory| PromptMemoryContext {
                     id: prompt_memory.id,
                     scope_key: prompt_memory.scope_key,
@@ -687,7 +693,7 @@ impl McpTool for FindSimilarWorkTool {
                     "query": { "type": "string" },
                     "prompt_memory_id": { "type": "string", "format": "uuid" },
                     "session_id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "近期记忆和 run 各自的候选条数，默认 20。关键词检索另取历史记忆，默认最多 100 条，随 limit 最多增至 200 条。" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "近期记忆和 run 各自的候选条数，默认 20。关键词检索另取历史记忆，默认最多 100 条，随 limit 最多增至 200 条；跨项目按各项目匹配强度交替选取，避免近期活跃项目占满候选。" },
                     "result_limit": { "type": "integer", "minimum": 1, "maximum": 10 }
                 }),
                 &["query"],
@@ -727,31 +733,24 @@ impl McpTool for FindSimilarWorkTool {
         let limit = normalize_limit(request.limit);
         let query_terms = search_terms(&request.query);
 
-        let mut prompt_runs = state
-            .timeline_reader
-            .as_ref()
-            .fetch(PromptRunReadQuery {
-                ids: Vec::new(),
-                id: None,
-                prompt_memory_id: request.prompt_memory_id.map(|value| value.to_string()),
-                session_id: request.session_id,
-                project: project.clone(),
-                source: None,
-                outcome: None,
-                before_created_at: None,
-                before_id: None,
-                order: PROMPT_RUN_ORDER_LATEST.to_string(),
-                limit,
-            })
-            .await?;
-        prompt_runs.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-
-        let prompt_run_tags =
-            fetch_recall_run_tags(&state, project.as_deref(), &prompt_runs).await?;
-        let tags_by_prompt_run = group_tags_by_prompt_run(&prompt_runs, &prompt_run_tags);
-        let candidates = state
-            .timeline_reader
-            .fetch(RecallMemoryQuery {
+        let (mut prompt_runs, prompt_memories) = tokio::try_join!(
+            state
+                .timeline_reader
+                .as_ref()
+                .fetch(RecallRunQuery(PromptRunReadQuery {
+                    ids: Vec::new(),
+                    id: None,
+                    prompt_memory_id: request.prompt_memory_id.map(|value| value.to_string()),
+                    session_id: request.session_id,
+                    project: project.clone(),
+                    source: None,
+                    outcome: None,
+                    before_created_at: None,
+                    before_id: None,
+                    order: PROMPT_RUN_ORDER_LATEST.to_string(),
+                    limit,
+                })),
+            state.timeline_reader.fetch(RecallMemoryQuery {
                 // A global ID lookup can reach a memory outside the recent window.
                 // Scoped searches keep their existing project corpus for hybrid scoring.
                 memory_id: request
@@ -766,12 +765,14 @@ impl McpTool for FindSimilarWorkTool {
                 },
                 limit,
                 context_order: false,
-            })
-            .await?;
-        let prompt_memories = candidates;
-
-        let (topics_by_id, source_runs_by_memory) =
-            recall_memory_links(&state, project.as_deref(), &prompt_memories).await?;
+            }),
+        )?;
+        prompt_runs.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        let (prompt_run_tags, (topics_by_id, source_runs_by_memory)) = tokio::try_join!(
+            fetch_recall_run_tags(&state, project.as_deref(), &prompt_runs),
+            recall_memory_links(&state, project.as_deref(), &prompt_memories),
+        )?;
+        let tags_by_prompt_run = group_tags_by_prompt_run(&prompt_runs, &prompt_run_tags);
 
         // 查询先拆成关键词和短语；结构化标签直接来自 prompt_run_tags。
         let query_phrases = search_phrases(&request.query, &query_terms);
@@ -984,7 +985,7 @@ impl McpTool for GetTopicKnowledgeTool {
             .unwrap_or(project.is_some() || is_scoped_drilldown);
         let memories = state
             .timeline_reader
-            .fetch(PromptMemoryReadQuery {
+            .fetch(RecallTopicMemoryQuery(PromptMemoryReadQuery {
                 id: None,
                 topic_key: request
                     .topic_key
@@ -997,7 +998,7 @@ impl McpTool for GetTopicKnowledgeTool {
                 status: None,
                 include_inactive,
                 limit,
-            })
+            }))
             .await?;
         let (topics_by_id, source_runs_by_memory) =
             recall_memory_links(&state, project.as_deref(), &memories).await?;
@@ -1018,7 +1019,7 @@ impl McpTool for GetTopicKnowledgeTool {
             if !ids.is_empty() {
                 let runs = state
                     .timeline_reader
-                    .fetch(PromptRunReadQuery {
+                    .fetch(RecallRunQuery(PromptRunReadQuery {
                         ids,
                         id: None,
                         project: project.clone(),
@@ -1030,7 +1031,7 @@ impl McpTool for GetTopicKnowledgeTool {
                         before_id: None,
                         order: PROMPT_RUN_ORDER_LATEST.into(),
                         limit: 30,
-                    })
+                    }))
                     .await?;
                 source_runs = runs.iter().map(prompt_run_list_item).collect();
             }
@@ -1092,7 +1093,7 @@ impl McpTool for SummarizeProjectActivityTool {
         let mut prompt_runs = state
             .timeline_reader
             .as_ref()
-            .fetch(PromptRunReadQuery {
+            .fetch(RecallRunQuery(PromptRunReadQuery {
                 ids: Vec::new(),
                 id: None,
                 prompt_memory_id: None,
@@ -1104,7 +1105,7 @@ impl McpTool for SummarizeProjectActivityTool {
                 before_id: None,
                 order: PROMPT_RUN_ORDER_LATEST.to_string(),
                 limit: normalize_limit(request.limit),
-            })
+            }))
             .await?;
         prompt_runs.sort_by(|left, right| right.created_at.cmp(&left.created_at));
 
@@ -2449,16 +2450,40 @@ fn search_terms(query: &str) -> Vec<String> {
 
 fn memory_recall_terms(query: &str, terms: &[String]) -> Vec<String> {
     let full_query = query.trim().to_lowercase();
-    let mut ranked: Vec<_> = terms.iter().map(String::as_str).collect();
-    ranked.sort_by(|a, b| term_weight(b).total_cmp(&term_weight(a)));
-
+    let split = full_query.replace(['和', '与', '及'], " ");
+    let mut phrases = search_terms(&split);
+    // Keep an identifier intact even when its separators split ordinary terms.
+    phrases.extend(diagnostic_search_terms(&split));
+    phrases.sort_by(|a, b| term_weight(b).total_cmp(&term_weight(a)));
     let mut selected = Vec::new();
-    for term in std::iter::once(full_query.as_str()).chain(ranked) {
+    let mut add = |term: &str| {
         let literal: String = term.chars().take(128).collect();
-        if !literal.is_empty() && !selected.contains(&literal) {
+        if selected.len() < 16 && literal.chars().count() >= 2 && !selected.contains(&literal) {
             selected.push(literal);
-            if selected.len() == 8 {
-                break;
+        }
+    };
+    add(&full_query);
+    for term in &phrases {
+        add(term);
+    }
+    for term in terms {
+        add(term);
+    }
+    // Round-robin bigrams give every Chinese phrase a bounded fallback, instead
+    // of spending the whole SQL budget on the first long clause.
+    let grams: Vec<Vec<String>> = phrases
+        .iter()
+        .filter(|s| s.chars().all(is_cjk))
+        .map(|s| {
+            let mut v = Vec::new();
+            push_cjk_ngrams(&s.chars().take(128).collect::<String>(), 2, &mut v);
+            v
+        })
+        .collect();
+    for i in 0..grams.iter().map(Vec::len).max().unwrap_or(0) {
+        for phrase in &grams {
+            if let Some(term) = phrase.get(i) {
+                add(term);
             }
         }
     }
@@ -3571,14 +3596,42 @@ mod tests {
     #[test]
     fn history_terms_deduplicate_the_full_query_and_bound_count_and_unicode_length() {
         let select = |q: &str| super::memory_recall_terms(q, &search_terms(q));
-        assert_eq!(select("  长期主义  "), ["长期主义"]);
+        assert!(select("  长期主义  ").contains(&"长期主义".into()));
         assert_eq!(select("MiXeD"), ["mixed"]);
         let query = "alpha beta gamma delta epsilon zeta theta iota kappa alpha";
         let terms = select(query);
-        assert_eq!(terms.len(), 8);
+        assert!(terms.len() <= 16);
         assert_eq!(terms[0], query);
         assert_eq!(terms.iter().collect::<HashSet<_>>().len(), terms.len());
-        assert_eq!(select(&"忆".repeat(160)), ["忆".repeat(128)]);
+        assert_eq!(select(&"忆".repeat(160))[0], "忆".repeat(128));
+        assert!(select(&"忆".repeat(160))
+            .iter()
+            .all(|s| s.chars().count() <= 128));
+    }
+
+    #[test]
+    fn history_terms_split_chinese_conjunctions_and_keep_mixed_identifiers() {
+        let select = |q: &str| super::memory_recall_terms(q, &search_terms(q));
+        for (query, expected) in [
+            (
+                "事务重算、成本和价格精度",
+                vec!["事务重算", "成本", "价格精度", "重算", "价格"],
+            ),
+            (
+                "取消与异步生命周期、RequestExecutor",
+                vec!["取消", "异步生命周期", "requestexecutor", "异步", "生命"],
+            ),
+            (
+                "交易过滤与代币审计、cancel_request",
+                vec!["交易过滤", "代币审计", "cancel_request"],
+            ),
+        ] {
+            let terms = select(query);
+            for term in expected {
+                assert!(terms.contains(&term.to_owned()), "{term}: {terms:?}");
+            }
+            assert!(terms.len() <= 16);
+        }
     }
 
     #[test]

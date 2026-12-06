@@ -16,6 +16,13 @@ pub(super) fn memory_columns(alias: &str) -> String {
         .join(",")
 }
 
+pub(super) fn recall_memory_columns(alias: &str) -> String {
+    memory_columns(alias).replace(
+        &format!("{alias}.metadata"),
+        &format!("json_remove({alias}.metadata, '$.history') AS metadata"),
+    )
+}
+
 fn optional_parsed<T: FromStr>(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<T>>
 where
     T::Err: std::error::Error + Send + Sync + 'static,

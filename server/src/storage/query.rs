@@ -15,6 +15,8 @@ pub(crate) const UNBOUNDED_SQL_LIMIT: u64 = i64::MAX as u64;
 #[derive(Clone, Debug)]
 pub enum TimelineReadQuery {
     RecallMemories(RecallMemoryQuery),
+    RecallTopicMemories(PromptMemoryReadQuery),
+    RecallRuns(PromptRunReadQuery),
     ProjectStats,
     ProjectTree {
         project: String,
@@ -97,6 +99,32 @@ pub struct RecallMemoryQuery {
 impl RecallMemoryQuery {
     pub(crate) fn keyword_limit(&self) -> u64 {
         self.limit.clamp(100, 200)
+    }
+}
+
+/// Recall projections omit revision snapshots and tool payloads in SQL. Full
+/// detail and worker reads retain their original projections.
+pub(crate) struct RecallTopicMemoryQuery(pub PromptMemoryReadQuery);
+
+impl TypedTimelineQuery for RecallTopicMemoryQuery {
+    type Output = Vec<PromptMemory>;
+    fn into_query(self) -> TimelineReadQuery {
+        TimelineReadQuery::RecallTopicMemories(self.0)
+    }
+    fn decode_result(result: TimelineReadResult) -> Result<Self::Output> {
+        result.into_prompt_memories()
+    }
+}
+
+pub(crate) struct RecallRunQuery(pub PromptRunReadQuery);
+
+impl TypedTimelineQuery for RecallRunQuery {
+    type Output = Vec<PromptRun>;
+    fn into_query(self) -> TimelineReadQuery {
+        TimelineReadQuery::RecallRuns(self.0)
+    }
+    fn decode_result(result: TimelineReadResult) -> Result<Self::Output> {
+        result.into_prompt_runs()
     }
 }
 

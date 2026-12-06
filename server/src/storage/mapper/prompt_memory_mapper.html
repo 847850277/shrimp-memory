@@ -59,7 +59,7 @@
         WHERE id = #{args.id}
     </update>
 
-    <sql id="memory_columns">
+    <sql id="memory_fields">
         `id,
             topic_id,
             revision_no,
@@ -75,9 +75,21 @@
                 ELSE DATE_FORMAT(invalid_at, '%Y-%m-%d %H:%i:%s.%f')
             END AS invalid_at,
             superseded_by,
-            CAST(metadata AS CHAR) AS metadata,
             DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at,
             DATE_FORMAT(updated_at, '%Y-%m-%d %H:%i:%s.%f') AS updated_at `
+    </sql>
+
+    <sql id="memory_columns">
+        <include refid="memory_fields"></include>
+        `, CAST(metadata AS CHAR) AS metadata `
+    </sql>
+    <sql id="recall_columns">
+        <include refid="memory_fields"></include>
+        `, CAST(JSON_REMOVE(metadata, '$.history') AS CHAR) AS metadata `
+    </sql>
+    <sql id="read_columns">
+        <if test="recall"><include refid="recall_columns"></include></if>
+        <if test="recall == false"><include refid="memory_columns"></include></if>
     </sql>
 
     <sql id="active_recall_scope">
@@ -98,29 +110,37 @@
             </if>
             ` ORDER BY updated_at DESC, id DESC LIMIT #{query.limit}) `
             <if test="patterns.len() > 0 && query.memory_id == null">
-                <!-- Keep the strongest literal matches before filling the history budget with broader terms. -->
-                `, keyword_matches AS (
-                    SELECT m.id AS candidate_id,
-                           CASE `
-                <foreach collection="patterns" item="pattern" index="priority">
-                    ` WHEN m.title LIKE #{pattern} ESCAPE '!' OR m.prompt LIKE #{pattern} ESCAPE '!'
+                `, keyword_scores AS (
+                    SELECT m.id AS candidate_id, m.project, m.updated_at, `
+                <foreach collection="patterns" item="pattern" index="priority" separator=" + ">
+                    ` CASE WHEN m.title LIKE #{pattern} ESCAPE '!' OR m.prompt LIKE #{pattern} ESCAPE '!'
                         OR m.scope_key LIKE #{pattern} ESCAPE '!' OR m.rationale LIKE #{pattern} ESCAPE '!'
                         OR m.remark LIKE #{pattern} ESCAPE '!' OR t.title LIKE #{pattern} ESCAPE '!'
-                        OR t.topic_key LIKE #{pattern} ESCAPE '!' THEN #{priority} `
+                        OR t.topic_key LIKE #{pattern} ESCAPE '!' THEN `
+                    <if test="priority == 0"> ` 32 ` </if>
+                    <if test="priority != 0"> ` 1 ` </if>
+                    ` ELSE 0 END `
                 </foreach>
-                ` END AS match_priority
+                ` AS match_score
                     FROM prompt_memories m LEFT JOIN memory_topics t
                       ON t.id = m.topic_id AND t.project = m.project AND t.status = 'active'
                     WHERE m.status = 'active' AND m.invalid_at IS NULL `
                 <if test="query.project != null">
                     ` AND m.project = #{query.project} `
                 </if>
-                ` HAVING match_priority IS NOT NULL
-                    ORDER BY match_priority, m.updated_at DESC, m.id DESC LIMIT #{keyword_limit}) `
+                `), ranked_keywords AS (
+                    SELECT candidate_id, updated_at, match_score,
+                        ROW_NUMBER() OVER (PARTITION BY project
+                            ORDER BY match_score DESC, updated_at DESC, candidate_id DESC) AS project_rank
+                    FROM keyword_scores WHERE match_score > 0
+                ), keyword_matches AS (
+                    SELECT candidate_id FROM ranked_keywords
+                    ORDER BY project_rank, match_score DESC, updated_at DESC, candidate_id DESC
+                    LIMIT #{keyword_limit}) `
             </if>
         </if>
         `SELECT `
-        <include refid="memory_columns"></include>
+        <include refid="recall_columns"></include>
         <if test="query.context_order == false">
             ` FROM prompt_memories JOIN (SELECT candidate_id FROM recent `
             <if test="patterns.len() > 0 && query.memory_id == null">
@@ -164,7 +184,7 @@
     <!-- Match registered topics before paging. Rows without an active catalog entry use the Rust legacy key rules. -->
     <select id="topic_key_page">
         `SELECT `
-        <include refid="memory_columns"></include>
+        <include refid="read_columns"></include>
         `, t.catalog_key FROM prompt_memories
           LEFT JOIN (SELECT id AS catalog_id, project AS catalog_project, topic_key AS catalog_key
                      FROM memory_topics WHERE status = 'active') t
@@ -180,9 +200,9 @@
     </select>
 
     <!-- 按话题、作用域和项目读取提示记忆。 -->
-    <select id="query">
+    <select id="read">
         `SELECT `
-        <include refid="memory_columns"></include>
+        <include refid="read_columns"></include>
         ` FROM prompt_memories`
         <where>
             <include refid="memory_filters"></include>

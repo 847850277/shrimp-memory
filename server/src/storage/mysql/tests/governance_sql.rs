@@ -84,7 +84,12 @@ async fn memory_keywords_bind_literal_patterns_and_limit_only_active_history_in_
         assert!(sql.contains("t.project = m.project AND t.status = 'active'"));
         assert_eq!(sql.contains("AND m.project = ?"), project.is_some());
         assert_eq!(sql.contains("AND project = ?"), project.is_some());
-        assert!(sql.contains("ORDER BY match_priority, m.updated_at DESC, m.id DESC LIMIT ?"));
+        assert!(sql.contains("PARTITION BY project"));
+        assert!(sql.contains(
+            "ORDER BY project_rank, match_score DESC, updated_at DESC, candidate_id DESC"
+        ));
+        assert!(sql.contains("JSON_REMOVE(metadata, '$.history')"));
+        assert!(!sql.contains("CAST(metadata AS CHAR)"));
         assert_eq!(sql.matches("LIMIT ?").count(), 2);
         assert!(!sql.contains(literal) && !sql.contains("路径") && !sql.contains("prompt_runs"));
         for column in [
@@ -107,11 +112,10 @@ async fn memory_keywords_bind_literal_patterns_and_limit_only_active_history_in_
             .unwrap();
         assert_eq!(args[first - 1].as_u64(), Some(limit));
         for (i, pattern) in [r"%50!%!_off!!!\path's%", "%路径%"].iter().enumerate() {
-            let offset = first + i * 8;
+            let offset = first + i * 7;
             assert!(args[offset..offset + 7]
                 .iter()
                 .all(|v| v == &Value::from(*pattern)));
-            assert_eq!(args[offset + 7].as_u64(), Some(i as u64));
         }
         assert_eq!(args.last().unwrap().as_u64(), Some(history_limit));
     }
@@ -171,7 +175,7 @@ async fn recall_reads_bind_candidate_ids_scope_and_limits() {
         PromptRunMapper::query(&db, &runs).await.unwrap();
         let mut memories = PromptMemoryReadQuery::by_id(&first);
         memories.project = project.clone();
-        read_prompt_memories(&db, &memories).await.unwrap();
+        read_prompt_memories(&db, &memories, false).await.unwrap();
 
         let sql = db.statements.lock().unwrap().drain(..).collect::<Vec<_>>();
         for ((sql, args), (predicate, limit)) in sql.iter().zip([
@@ -215,7 +219,7 @@ async fn key_drilldown_pages_past_unrelated_legacy_rows_before_applying_result_l
         .lock()
         .unwrap()
         .extend([Value::Array(newer), rows(json!([legacy, registered]))]);
-    let matches = read_prompt_memories(&db, &query).await.unwrap();
+    let matches = read_prompt_memories(&db, &query, false).await.unwrap();
     assert_eq!(
         matches.iter().map(|m| m.id).collect::<Vec<_>>(),
         [Uuid::from_u128(2), Uuid::from_u128(1)]
@@ -354,4 +358,31 @@ async fn inferred_topic_merge_binds_only_locked_project_rows_and_keeps_an_archiv
         ]
     );
     assert!(calls.last().unwrap().0.contains("status = 'archived'"));
+}
+
+#[tokio::test]
+async fn recall_projections_skip_large_payloads_but_detail_reads_keep_them() {
+    let db = RecordingExecutor::new(Ok(0), None);
+    let memory = crate::storage::PromptMemoryReadQuery::by_id("memory");
+    for recall in [false, true] {
+        read_prompt_memories(&db, &memory, recall).await.unwrap();
+        let (sql, _) = db.statements.lock().unwrap().pop().unwrap();
+        assert_eq!(sql.contains("JSON_REMOVE(metadata, '$.history')"), recall);
+        assert_eq!(sql.contains("CAST(metadata AS CHAR)"), !recall);
+        assert!(sql.contains("prompt,"));
+        for field in ["environment", "fact_time", "verification_status"] {
+            assert!(!sql.contains(field));
+        }
+    }
+    let run = crate::storage::PromptRunReadQuery::by_id("run");
+    PromptRunMapper::recall_query(&db, &run).await.unwrap();
+    let (sql, _) = db.statements.lock().unwrap().pop().unwrap();
+    assert!(sql.contains("CASE WHEN response_summary IS NULL THEN response_text ELSE NULL END"));
+    assert!(sql.contains("JSON_OBJECT('tool_call_count'"));
+    assert!(!sql.contains("CAST(metadata AS CHAR)"));
+    assert!(sql.contains("request_text,"));
+    PromptRunMapper::query(&db, &run).await.unwrap();
+    let (sql, _) = db.statements.lock().unwrap().pop().unwrap();
+    assert!(sql.contains("CAST(metadata AS CHAR)"));
+    assert!(!sql.contains("JSON_OBJECT"));
 }

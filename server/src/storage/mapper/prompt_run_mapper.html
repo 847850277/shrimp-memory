@@ -76,7 +76,7 @@
     </update>
 
     <!-- 按提示记忆、会话和项目读取执行记录。 -->
-    <select id="query">
+    <select id="read">
         `SELECT
             id,
             prompt_memory_id,
@@ -84,12 +84,29 @@
             session_id,
             project,
             request_text,
-            response_text,
+            `
+        <if test="recall">
+            ` CASE WHEN response_summary IS NULL THEN response_text ELSE NULL END AS response_text,
+              (response_summary IS NOT NULL OR response_text IS NULL) AS recall_response_text_is_null,
+              (response_summary IS NULL) AS recall_response_summary_is_null, `
+        </if>
+        <if test="recall == false"> ` response_text, ` </if>
+        `
             response_summary,
             feedback,
             outcome,
             duration_seconds,
-            CAST(metadata AS CHAR) AS metadata,
+            `
+        <if test="recall">
+            ` CAST(JSON_OBJECT('tool_call_count', CAST(GREATEST(
+                CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.tool_call_count')) = 'INTEGER'
+                    THEN GREATEST(CAST(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tool_call_count')) AS DECIMAL(20, 0)), 0) ELSE 0 END,
+                CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.tool_calls')) = 'ARRAY'
+                    THEN JSON_LENGTH(metadata, '$.tool_calls') ELSE 0 END
+            ) AS UNSIGNED)) AS CHAR) AS metadata, `
+        </if>
+        <if test="recall == false"> ` CAST(metadata AS CHAR) AS metadata, ` </if>
+        `
             CASE
                 WHEN memory_extracted_at IS NULL THEN NULL
                 ELSE DATE_FORMAT(memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f')

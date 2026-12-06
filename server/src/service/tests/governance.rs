@@ -316,7 +316,7 @@ impl TimelineReadStore for RecordingTimelineStore {
                     topics.into_iter().take(q.limit as usize).cloned().collect(),
                 )
             }
-            TimelineReadQuery::PromptMemories(q) => {
+            TimelineReadQuery::PromptMemories(q) | TimelineReadQuery::RecallTopicMemories(q) => {
                 let mut memories: Vec<_> = s
                     .saved_prompt_memories
                     .iter()
@@ -359,7 +359,7 @@ impl TimelineReadStore for RecordingTimelineStore {
                         .collect(),
                 )
             }
-            TimelineReadQuery::PromptRuns(q) => {
+            TimelineReadQuery::PromptRuns(q) | TimelineReadQuery::RecallRuns(q) => {
                 let mut runs: Vec<_> = s
                     .saved_prompt_runs
                     .iter()

@@ -1,8 +1,8 @@
 mod console;
 mod governance;
 mod schema;
-mod topic_refine;
 mod topic_consolidate;
+mod topic_refine;
 use crate::domain::governance::{CurateMemory, MergeTopics, TopicMergeResult};
 use std::{collections::HashSet, future::Future, time::Duration};
 
@@ -1192,13 +1192,17 @@ fn truncate_for_column(value: &str, max_chars: usize) -> String {
 async fn read_prompt_memories(
     db: &dyn Executor,
     query: &PromptMemoryReadQuery,
+    recall: bool,
 ) -> Result<Vec<PromptMemory>> {
     let Some(key) = query.topic_key.as_deref() else {
-        return PromptMemoryMapper::query(db, query)
-            .await?
-            .into_iter()
-            .map(|row| row.into_domain())
-            .collect();
+        return if recall {
+            PromptMemoryMapper::recall_query(db, query).await?
+        } else {
+            PromptMemoryMapper::query(db, query).await?
+        }
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect();
     };
     // Registered topics are filtered in SQL. Legacy metadata and scope keys use
     // the same normalizer as ingestion and are checked before counting a match.
@@ -1212,12 +1216,15 @@ async fn read_prompt_memories(
             cursor.as_ref().map(|c| c.0.as_str()),
             cursor.as_ref().map(|c| c.1.as_str()),
             page_size,
+            recall,
         )
         .await?;
         let full = page.len() == page_size as usize;
         cursor = page.last().map(|row| row.read_cursor());
         for row in page {
-            let in_catalog = row.catalog_key.is_some();
+            // MySQL can decode a nullable text expression as an empty string.
+            // Only the requested catalog key proves this row matched in SQL.
+            let in_catalog = row.catalog_key.as_deref() == Some(key);
             let memory = row.into_domain()?;
             let selected = if key == crate::domain::UNCLASSIFIED_TOPIC_KEY {
                 memory.topic_id.is_none()
@@ -1276,8 +1283,14 @@ impl TimelineReadStore for MysqlStore {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(TimelineReadResult::MemoryTopics(topics))
             }
-            TimelineReadQuery::PromptMemories(query) => {
-                let prompt_memories = read_prompt_memories(&self.rb, &query)
+            q @ (TimelineReadQuery::PromptMemories(_)
+            | TimelineReadQuery::RecallTopicMemories(_)) => {
+                let (query, recall) = match q {
+                    TimelineReadQuery::PromptMemories(q) => (q, false),
+                    TimelineReadQuery::RecallTopicMemories(q) => (q, true),
+                    _ => unreachable!(),
+                };
+                let prompt_memories = read_prompt_memories(&self.rb, &query, recall)
                     .await
                     .context("failed to query prompt memories")?;
                 storage_log::read_query_completed("prompt_memories", prompt_memories.len());
@@ -1294,10 +1307,15 @@ impl TimelineReadStore for MysqlStore {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(TimelineReadResult::PromptMemorySources(sources))
             }
-            TimelineReadQuery::PromptRuns(query) => {
-                let rows = PromptRunMapper::query(&self.rb, &query)
-                    .await
-                    .context("failed to query prompt runs")?;
+            q @ (TimelineReadQuery::PromptRuns(_) | TimelineReadQuery::RecallRuns(_)) => {
+                let rows = match q {
+                    TimelineReadQuery::PromptRuns(q) => PromptRunMapper::query(&self.rb, &q).await,
+                    TimelineReadQuery::RecallRuns(q) => {
+                        PromptRunMapper::recall_query(&self.rb, &q).await
+                    }
+                    _ => unreachable!(),
+                }
+                .context("failed to query prompt runs")?;
                 storage_log::read_query_completed("prompt_runs", rows.len());
                 let prompt_runs = rows
                     .into_iter()

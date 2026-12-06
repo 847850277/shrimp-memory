@@ -14,6 +14,22 @@ use crate::{
 /// 负责提示词执行记录的建表、插入和条件查询。
 pub(crate) struct PromptRunMapper;
 
+impl PromptRunMapper {
+    pub(crate) async fn query(
+        rb: &dyn rbatis::executor::Executor,
+        query: &PromptRunReadQuery,
+    ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
+        Self::read(rb, query, false).await
+    }
+
+    pub(crate) async fn recall_query(
+        rb: &dyn rbatis::executor::Executor,
+        query: &PromptRunReadQuery,
+    ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
+        Self::read(rb, query, true).await
+    }
+}
+
 #[rbatis::html_sql("src/storage/mapper/prompt_run_mapper.html")]
 impl PromptRunMapper {
     /// Covering-index scan with the same eligibility, cursor and ordering as full runs.
@@ -64,9 +80,10 @@ impl PromptRunMapper {
     }
 
     /// 按提示记忆、会话、项目等条件读取执行记录。
-    pub(crate) async fn query(
+    async fn read(
         rb: &dyn rbatis::executor::Executor,
         query: &PromptRunReadQuery,
+        recall: bool,
     ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
         rbatis::impled!()
     }

@@ -17,8 +17,10 @@ impl TimelineReadStore for SqliteStore {
             Ok(match query {
                 Q::MemoryTopics(q) => R::MemoryTopics(topics(db, &q)?),
                 Q::PromptMemories(q) => R::PromptMemories(memories(db, &q)?),
+                Q::RecallTopicMemories(q) => R::PromptMemories(read_memories(db, &q, true)?),
                 Q::PromptMemorySources(q) => R::PromptMemorySources(sources(db, &q)?),
-                Q::PromptRuns(q) => R::PromptRuns(runs(db, &q)?),
+                Q::PromptRuns(q) => R::PromptRuns(runs(db, &q, false)?),
+                Q::RecallRuns(q) => R::PromptRuns(runs(db, &q, true)?),
                 Q::PromptRunTags(q) => R::PromptRunTags(tags(db, &q)?),
                 Q::RecallMemories(q) => R::RecallMemories(recall(db, &q)?),
                 Q::ProjectStats => R::ProjectStats(console::stats(db)?),
@@ -104,7 +106,19 @@ pub(super) fn topics(db: &Connection, q: &MemoryTopicReadQuery) -> Result<Vec<Me
 }
 
 pub(super) fn memories(db: &Connection, q: &PromptMemoryReadQuery) -> Result<Vec<PromptMemory>> {
-    let columns = rows::memory_columns("m");
+    read_memories(db, q, false)
+}
+
+fn read_memories(
+    db: &Connection,
+    q: &PromptMemoryReadQuery,
+    recall: bool,
+) -> Result<Vec<PromptMemory>> {
+    let columns = if recall {
+        rows::recall_memory_columns("m")
+    } else {
+        rows::memory_columns("m")
+    };
     let from = if q.topic_key.is_some() {
         format!("SELECT {columns} FROM prompt_memories m LEFT JOIN memory_topics t ON t.id=m.topic_id AND t.project=m.project AND t.status='active'")
     } else {
@@ -150,8 +164,21 @@ fn sources(db: &Connection, q: &PromptMemorySourceReadQuery) -> Result<Vec<Promp
     )
 }
 
-fn runs(db: &Connection, q: &PromptRunReadQuery) -> Result<Vec<PromptRun>> {
-    let mut s = Select::new("SELECT r.* FROM prompt_runs r");
+fn runs(db: &Connection, q: &PromptRunReadQuery, recall: bool) -> Result<Vec<PromptRun>> {
+    let projection = if recall {
+        "SELECT r.id,r.prompt_memory_id,r.source,r.session_id,r.project,r.request_text,
+         CASE WHEN r.response_summary IS NULL THEN r.response_text ELSE NULL END AS response_text,
+         r.response_summary,r.feedback,r.outcome,r.duration_seconds,r.memory_extracted_at,r.created_at,
+         json_object('tool_call_count',max(
+            CASE WHEN json_type(r.metadata,'$.tool_call_count')='integer'
+                THEN max(json_extract(r.metadata,'$.tool_call_count'),0) ELSE 0 END,
+            CASE WHEN json_type(r.metadata,'$.tool_calls')='array'
+                THEN json_array_length(r.metadata,'$.tool_calls') ELSE 0 END)) AS metadata
+         FROM prompt_runs r"
+    } else {
+        "SELECT r.* FROM prompt_runs r"
+    };
+    let mut s = Select::new(projection);
     s.list("r.id", &q.ids)?;
     s.eq("r.id", &q.id);
     if let Some(id) = q.prompt_memory_id.as_ref().filter(|v| !v.is_empty()) {
@@ -214,7 +241,7 @@ fn like_pattern(term: &str) -> String {
 }
 
 fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<PromptMemory>> {
-    let columns = rows::memory_columns("m");
+    let columns = rows::recall_memory_columns("m");
     let mut active = Select::new("SELECT id, project, updated_at FROM prompt_memories");
     active
         .sql
@@ -240,19 +267,25 @@ fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<PromptMemory>> {
                 .search_terms
                 .iter()
                 .filter(|s| !s.is_empty())
-                .take(8)
+                .take(16)
                 .map(|s| like_pattern(s))
                 .collect();
             let terms = active.bind(serde_json::to_string(&patterns)?);
             let budget = active.bind(limit(q.keyword_limit()));
-            sql.push_str(&format!(r", hits AS (SELECT a.id FROM active a JOIN prompt_memories m ON m.id=a.id
+            sql.push_str(&format!(r", keyword_scores AS (SELECT a.id,a.project,a.updated_at,
+                sum(CASE WHEN k.key=0 THEN 32 ELSE 1 END) AS match_score
+                FROM active a JOIN prompt_memories m ON m.id=a.id
                 LEFT JOIN memory_topics t ON t.id=m.topic_id AND t.project=m.project AND t.status='active'
                 CROSS JOIN json_each({terms}) k
                 WHERE m.title LIKE k.value ESCAPE '\' OR m.prompt LIKE k.value ESCAPE '\'
                     OR m.scope_key LIKE k.value ESCAPE '\' OR m.rationale LIKE k.value ESCAPE '\'
                     OR m.remark LIKE k.value ESCAPE '\' OR t.title LIKE k.value ESCAPE '\'
                     OR t.topic_key LIKE k.value ESCAPE '\'
-                GROUP BY a.id ORDER BY min(k.key), a.updated_at DESC, a.id DESC LIMIT {budget})"));
+                GROUP BY a.id), ranked_keywords AS (
+                    SELECT id,updated_at,match_score,ROW_NUMBER() OVER (PARTITION BY project
+                        ORDER BY match_score DESC,updated_at DESC,id DESC) AS project_rank FROM keyword_scores
+                ), hits AS (SELECT id FROM ranked_keywords
+                    ORDER BY project_rank,match_score DESC,updated_at DESC,id DESC LIMIT {budget})"));
             candidates.push_str(" UNION SELECT id FROM hits");
         }
         sql.push_str(&format!(

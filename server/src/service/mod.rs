@@ -2116,6 +2116,7 @@ fn validate_prompt_run_tag(tag: &PromptRunTag) -> Result<()> {
 #[cfg(test)]
 mod tests {
     mod console_routes;
+    mod cross_recall;
     mod extraction_concurrency;
     mod extraction_sweep;
     mod global_recall;
