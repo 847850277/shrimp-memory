@@ -3,6 +3,7 @@ mod governance;
 mod jobs;
 mod read;
 mod rows;
+mod topic_refine;
 mod write;
 
 use std::{
@@ -18,7 +19,7 @@ use rusqlite::{
 };
 use tokio::sync::Mutex;
 
-use crate::domain::{fallback_topic_key, verification_rank};
+use crate::domain::fallback_topic_key;
 
 /// A single connection also keeps a private :memory: database alive across requests.
 /// Queue asynchronously before dispatching work onto Tokio's blocking threads.
@@ -62,9 +63,6 @@ impl SqliteStore {
                     ctx.get::<Option<String>>(0)?.as_deref(),
                     &ctx.get::<String>(1)?,
                 ))
-            })?;
-            db.create_scalar_function("verification_rank", 1, pure, |ctx| {
-                Ok(verification_rank(&ctx.get::<String>(0)?))
             })?;
             db.create_scalar_function("utc_now", 0, FunctionFlags::SQLITE_UTF8, |_| {
                 Ok(timestamp(Utc::now()))

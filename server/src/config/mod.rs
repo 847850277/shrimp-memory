@@ -9,7 +9,8 @@ mod storage;
 pub(crate) use app::AppConfig;
 pub(crate) use digest::{
     LlmDigestConfig, LlmProvider, LlmRequestLimits, PromptMemoryExtractJobConfig,
-    PromptMemoryLifecycleJobConfig, PromptRunDigestConfig, PromptRunDigestJobConfig,
+    PromptMemoryLifecycleJobConfig, PromptMemoryTopicJobConfig, PromptRunDigestConfig,
+    PromptRunDigestJobConfig,
 };
 pub(crate) use prompt_run_logging::PromptRunLogMode;
 #[cfg(test)]

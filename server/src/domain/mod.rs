@@ -12,12 +12,11 @@ mod prompt_run_digest_job;
 mod prompt_run_tag;
 
 pub(crate) use memory_topic::{
-    derive_topic_key_from_scope_key, deterministic_memory_topic_id, fallback_topic_key,
-    normalize_topic_key, MemoryTopic,
+    deterministic_memory_topic_id, fallback_topic_key, normalize_topic_key, MemoryTopic,
+    UNCLASSIFIED_TOPIC_KEY,
 };
 pub(crate) use prompt_memory::{
-    normalize_environment, normalize_relation_type, normalize_verification_status,
-    verification_rank, PromptMemory,
+    normalize_environment, normalize_verification_status, PromptMemory,
 };
 pub(crate) use prompt_memory_candidate::PromptMemoryCandidate;
 pub(crate) use prompt_memory_extract_job::PromptMemoryExtractJob;

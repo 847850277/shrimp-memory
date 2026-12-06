@@ -17,6 +17,12 @@ services:
       - ./server.env:/app/.env:ro
     mem_limit: ${SERVER_MEM_LIMIT:-512m}
     cpus: ${SERVER_CPUS:-0.50}
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--max-time", "10", "http://127.0.0.1:7879/api/v1/projects"]
+      interval: 30s
+      timeout: 15s
+      retries: 3
+      start_period: 30s
     logging:
       driver: json-file
       options:

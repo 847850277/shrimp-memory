@@ -1,5 +1,5 @@
-CREATE DATABASE IF NOT EXISTS shrimp_memory DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;
-USE shrimp_memory;
+-- Select an explicit database with the client before applying this schema.
+-- No USE or CREATE DATABASE here; the selected database is managed by the operator.
 
 CREATE TABLE IF NOT EXISTS memory_topics (
     id VARCHAR(36) PRIMARY KEY COMMENT '话题主键（按 project + topic_key 确定性生成）',
@@ -18,11 +18,7 @@ CREATE TABLE IF NOT EXISTS memory_topics (
 CREATE TABLE IF NOT EXISTS prompt_memories (
     id VARCHAR(36) PRIMARY KEY COMMENT '提示记忆主键',
     topic_id VARCHAR(36) NULL COMMENT '归属话题主键（memory_topics.id）',
-    knowledge_series_id VARCHAR(36) NULL COMMENT '知识点系列标识，同系列版本共用',
-    version_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '版本号，从 1 递增',
-    previous_version_id VARCHAR(36) NULL COMMENT '前一版本知识点主键',
-    relation_type VARCHAR(32) NOT NULL DEFAULT 'initial' COMMENT '关系类型：initial/version_update/parallel/conflict',
-    related_memory_id VARCHAR(36) NULL COMMENT '关联或冲突知识点主键',
+    revision_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '原地更新乐观锁序号',
     environment VARCHAR(64) NULL COMMENT '适用环境：local/staging/production/ci/general/unknown',
     fact_time DATETIME(6) NULL COMMENT '事实发生时间',
     verification_status VARCHAR(32) NOT NULL DEFAULT 'unknown' COMMENT '验证状态：planned/implemented_local/verified_local/deployed_unverified/verified_production/unknown',
@@ -38,17 +34,16 @@ CREATE TABLE IF NOT EXISTS prompt_memories (
     metadata JSON NOT NULL COMMENT '扩展元数据',
     created_at DATETIME(6) NOT NULL COMMENT '创建时间',
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-    KEY idx_prompt_memories_project_topic_created (project, topic_id, created_at),
-    KEY idx_prompt_memories_series_version (knowledge_series_id, version_no),
-    KEY idx_prompt_memories_project_status_created_at (project, status, created_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词记忆表（知识点与版本）';
+    KEY idx_prompt_memories_project_topic_updated (project, topic_id, updated_at),
+    KEY idx_prompt_memories_project_status_updated_at (project, status, updated_at)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词记忆表（完整知识卡片）';
 
 CREATE TABLE IF NOT EXISTS prompt_memory_sources (
     id VARCHAR(36) PRIMARY KEY COMMENT '关联主键（按 memory_id + run_id 确定性生成）',
     prompt_memory_id VARCHAR(36) NOT NULL COMMENT '知识点主键',
     prompt_run_id VARCHAR(36) NOT NULL COMMENT '来源执行记录主键',
     project VARCHAR(128) NULL COMMENT '所属项目快照',
-    relation_role VARCHAR(32) NOT NULL DEFAULT 'evidence' COMMENT '来源角色：evidence / confirmation / conflict',
+    relation_role VARCHAR(32) NOT NULL DEFAULT 'evidence' COMMENT '来源角色：evidence / confirmation / update',
     created_at DATETIME(6) NOT NULL COMMENT '关联创建时间',
     UNIQUE KEY uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id),
     KEY idx_prompt_memory_sources_run (prompt_run_id),
@@ -131,7 +126,7 @@ CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
     skip_reason TEXT NULL COMMENT 'LLM 判断跳过的原因',
     last_error TEXT NULL COMMENT '最近一次失败原因',
     result_prompt_memory_id VARCHAR(36) NULL COMMENT '成功 create/merge 后关联的 prompt_memory_id',
-    result_type VARCHAR(32) NULL COMMENT '处理结果类型：create/new_version/parallel/conflict/merge/skip/backend_disabled',
+    result_type VARCHAR(32) NULL COMMENT '处理结果类型：create/update_memory/merge/skip/backend_disabled',
     metadata JSON NOT NULL COMMENT '扩展元数据',
     created_at DATETIME(6) NOT NULL COMMENT '业务创建时间',
     updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',

@@ -30,7 +30,7 @@ pub enum TimelineReadQuery {
 
 #[derive(Clone, Debug)]
 pub enum TimelineReadResult {
-    RecallMemories(Vec<(PromptMemory, u32)>),
+    RecallMemories(Vec<PromptMemory>),
     ProjectStats(Vec<ProjectStats>),
     ProjectTree(ProjectTree),
     MemoryTopics(Vec<MemoryTopic>),
@@ -101,7 +101,7 @@ impl RecallMemoryQuery {
 }
 
 impl TypedTimelineQuery for RecallMemoryQuery {
-    type Output = Vec<(PromptMemory, u32)>;
+    type Output = Vec<PromptMemory>;
     fn into_query(self) -> TimelineReadQuery {
         TimelineReadQuery::RecallMemories(self)
     }
@@ -125,7 +125,7 @@ pub struct MemoryTopicReadQuery {
 
 impl MemoryTopicReadQuery {
     /// Identity resolution needs the complete catalog, including merge aliases.
-    pub(crate) fn for_project_extraction(project: &str) -> Self {
+    pub(crate) fn for_project_catalog(project: &str) -> Self {
         Self {
             ids: Vec::new(),
             id: None,
@@ -154,7 +154,6 @@ pub struct PromptMemoryReadQuery {
     pub topic_key: Option<String>,
     pub id: Option<String>,
     pub topic_id: Option<String>,
-    pub knowledge_series_id: Option<String>,
     pub scope_key: Option<String>,
     pub project: Option<String>,
     pub status: Option<String>,
@@ -169,7 +168,6 @@ impl PromptMemoryReadQuery {
             topic_key: None,
             id: Some(id.into()),
             topic_id: None,
-            knowledge_series_id: None,
             scope_key: None,
             project: None,
             status: None,

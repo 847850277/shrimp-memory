@@ -1,10 +1,10 @@
 <div align="center">
 
-# 🦐 Shrimp Memory
+# 🦐 Shrimp Memory v1.0.0
 
 ### **Own Your Memory. Distill Your Daily Work into a Compounding Engineering Asset.**
 
-> **No manual note-taking required — every coding session silently compounds into a versioned, traceable knowledge tree that belongs 100% to you.**
+> **No manual note-taking required — every coding session silently compounds into complete, traceable memory cards that belongs 100% to you.**
 
 [![Rust](https://img.shields.io/badge/Rust-1.89+-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![MCP](https://img.shields.io/badge/MCP-Streamable%20HTTP-2563EB)](https://modelcontextprotocol.io/)
@@ -14,9 +14,9 @@
 [简体中文](README.md) | **English**
 
 [Why Shrimp Memory](#-why-shrimp-memory) ·
-[Architecture](#-architecture-evolution-trees-not-flat-notes) ·
+[Architecture](#-architecture-decoupled-two-layer-memory) ·
 [Quick Start](#-quick-start) ·
-[Web Console](#-visual-evolution-tree-console) ·
+[Web Console](#-memory-console) ·
 [MCP & Hooks](#-mcp-protocol--capture-hooks) ·
 [LLM Backends](#-llm-backend-configuration)
 
@@ -30,45 +30,50 @@ Most AI pair-programming sessions are **ephemeral**: thousands of turns of archi
 
 **Shrimp Memory** is a **local-first, self-hosted** temporal engineering memory server written in Rust:
 
-- **Turn daily coding into compounding assets**: Stop hooks silently capture your Codex / Antigravity sessions, and background workers distill them into structured **Topics → Knowledge Series (`v1 → v2 → v3`) → Source Evidence** without interrupting your flow.
-- **Models are rented compute; your memory tree is the asset you keep**: Every transcript, structured tag, and versioned memory lives **100% in your own single-file SQLite or self-hosted MySQL**. Whether you use Codex today, Claude or Gemini tomorrow, or a local model next month, pointing any MCP client at `/mcp` immediately inherits your engineering history.
-- **No silent overwrites — preserve time, parallels, and conflicts**: Engineering decisions evolve and often differ across environments. Shrimp Memory models `initial` / `version_update` / `parallel` / `conflict` relations alongside verification levels, and ships a built-in single-binary Web Console so **agents read/write via MCP while humans inspect and curate the tree**.
+- **Turn daily coding into compounding assets**: Stop hooks silently capture your Codex / Antigravity sessions, and background workers distill them into structured **Topics → Complete Memory Cards → Source Evidence** without interrupting your flow.
+- **Models are rented compute; your memory tree is the asset you keep**: Every transcript, structured tag, and complete memory lives **100% in your own single-file SQLite or self-hosted MySQL**. Whether you use Codex today, Claude or Gemini tomorrow, or a local model next month, pointing any MCP client at `/mcp` immediately inherits your engineering history.
+- **Complete cards updated in place**: Each memory keeps its ID, integrates previous prerequisites with new facts, and uses revision_no for optimistic locking. The last 20 complete snapshots live in metadata.history and stay out of default recall.
 
 ---
 
-## 🌳 Architecture: Evolution Trees, Not Flat Notes
+## 🌳 Architecture: Decoupled Two-Layer Memory
 
 ```mermaid
 flowchart LR
-    A["AI Agent<br/>(Codex / Antigravity / Any MCP Client)"] -- "Silent Stop Hook Capture<br/>POST /mcp" --> B["prompt_runs<br/>Raw Turns · Tool Traces · Duration"]
-    B -- "Async Digest & Tagging<br/>(Shared Rate Limit + Backfill Jobs)" --> C["prompt_run_tags<br/>Intent · Area · Stage · Decision State"]
-    C -- "Sliding-Window Extraction<br/>(Version Guard + Zero-Waste Dedup)" --> D["Topic<br/>↓<br/>Knowledge Series (v1 → v2 → v3 / parallel / conflict)<br/>↓<br/>Source Runs (Many-to-Many Evidence)"]
-    D -- "Cross-Project Hybrid Recall<br/>(SQL History + BM25 + Version/Trust Boost)" --> A
-    D <-- "Browse · Curate · Merge Topics<br/>Web Console (/ & /ui)" --> E["Developer<br/>Human-in-the-Loop"]
+    A[AI Agent] -->|Stop Hook / MCP| B[prompt_runs: raw evidence]
+    B -->|Digest and tagging| C[prompt_run_tags]
+    B --> D[Complete PromptMemory]
+    C -->|Independent extraction: create / merge / update_memory| D
+    D -->|Independent Topic Worker| T[High-level Topic catalog]
+    T --> R[Topic → Complete cards: recall and console]
+    D --> R
+    R --> A
 ```
+
+**v1.0.0 runs two independent pipelines.** The first extracts complete `PromptMemory` cards from runs and tags: `create` adds a card, `merge` attaches evidence, and `update_memory` integrates old prerequisites and new facts under the same ID. `revision_no` guards concurrent updates; `metadata.history` keeps at most 20 complete previous snapshots, excluded from default recall. The independent [Topic Worker](prompts/prompt_memory_topic_refine.md) organizes unclassified cards into a small set of stable business domains without changing their content, `updated_at`, or `revision_no`.
+
+`PROMPT_MEMORY_EXTRACT_CONCURRENCY` controls concurrency across projects while each project remains mutually exclusive. Configure topic refinement with `PROMPT_MEMORY_TOPIC_JOB_ENABLED`, `PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS`, and `PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE`. Optional `MCP_READ_ONLY=true` exposes only query tools and blocks management writes while workers continue; keep it `false` on production services receiving Hook uploads.
 
 | Layer | What It Stores | Problem It Solves |
 | --- | --- | --- |
 | **Topic** | Normalized module, subsystem, or long-running theme (`topic_key`) per project | Keeps knowledge organized; supports merging & archiving with audit reasons |
-| **Knowledge Series** | Versioned conclusions (`v1 → v2 → v3`), `parallel` facts, and explicit `conflict` records | Gives you the latest conclusion immediately while preserving *why* it changed |
+| **Memory Card** | Complete knowledge, qualifiers, revision_no and updated_at | Updates one stable ID and keeps a bounded audit trail |
 | **Source Runs** | Original prompts, responses, one-line summaries, outcomes, and tags (many-to-many) | Lets you drill from any abstract memory straight back to the raw engineering turn |
 
-> **Recall Ranking**: Candidate memories combine recent context with parameterized SQL full-history keyword hits, then rank via BM25, tag overlap, and lightweight semantic similarity. Matched series prioritize the **latest active version**, weighted by verification tier (`verified_production > verified_local > deployed_unverified > implemented_local > planned / unknown`).
+> **Recall Ranking**: Candidate memories combine recent context with parameterized SQL full-history keyword hits, then rank via BM25, tag overlap, and lightweight semantic similarity. Cards rank by semantic relevance and `updated_at`; environment, fact time, and verification tier do not boost recall scores.
 
 ---
 
-## 🖥️ Visual Evolution Tree Console
+## 🖥️ Memory Console
 
-The single Rust binary embeds the full Web Evolution Tree Console (`/` or `/ui`) with zero frontend build step: browse topics and version chains by project, inspect the exact source runs behind every version, mark memories **Verified in Production / Deprecated**, edit metadata, or merge duplicate topics.
-
-![Shrimp Memory Evolution Tree Console Preview](docs/assets/console-preview.jpg)
+The single Rust binary embeds the memory console (`/` or `/ui`) with no frontend build step: browse topics and complete cards, inspect source runs, curate status and remarks, move cards, or merge topics. Unclassified cards remain available for recall and appear in the “Unclassified” group.
 
 | JSON Endpoint | Purpose |
 | --- | --- |
 | `GET /api/v1/projects` | Active topics, active memories, total runs, and pending extraction counts per project |
-| `GET /api/v1/projects/{project}/tree?include_inactive=true&q=...` | Full project evolution tree; preserves entire version chains on search matches |
+| `GET /api/v1/projects/{project}/tree?include_inactive=true&q=...` | Project topics and complete cards; search matches current content |
 | `GET /api/v1/runs/{run_id}` | Full request, response, summary, and structured tags for one source run |
-| `POST /api/v1/memories/{memory_id}/curate` | Curate status, verification level, environment, remark, or target topic |
+| `POST /api/v1/memories/{memory_id}/curate` | Curate status, remark, or target topic |
 | `POST /api/v1/topics/merge` | Merge multiple topics and all linked memories inside a project, archiving sources |
 
 - **Write Protection**: Set `ADMIN_TOKEN` to require `Authorization: Bearer <token>` or `X-Admin-Token` on JSON write endpoints and the two MCP governance tools (stored in browser `sessionStorage` when entered in the console header).
@@ -125,7 +130,7 @@ sh start.sh
 
 - On an empty database, the server auto-creates all 8 tables in `utf8mb4_unicode_ci` (no physical foreign keys — links are application-managed with lookup and unique indexes). To initialize database and tables manually, run [docs/schema.mysql.sql](docs/schema.mysql.sql):
   ```bash
-  mysql --default-character-set=utf8mb4 -u your_mysql_user -p < docs/schema.mysql.sql
+  mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
 - Binds `127.0.0.1:7879` by default; set `SERVER_BIND_HOST=0.0.0.0` in `server.env` if external binding is required.
 
@@ -133,7 +138,7 @@ sh start.sh
 
 ## 🤖 LLM Backend Configuration
 
-Digest generation, tagging, and memory extraction share one LLM backend and process-wide rate limiter (defaults: `LLM_MAX_RPM=20`, `LLM_MAX_CONCURRENCY=1`, automatic global cooldown on HTTP 429 with persistent job retry).
+Digest generation, tagging, memory extraction, and independent topic refinement share one LLM backend and process-wide rate limiter (defaults: `LLM_MAX_RPM=20`, `LLM_MAX_CONCURRENCY=1`, automatic global cooldown on HTTP 429 with persistent job retry).
 
 ### Default: OpenAI-Compatible Chat Completions (Recommended)
 
@@ -204,7 +209,7 @@ Implements Streamable HTTP MCP (`initialize` / `ping` / `resources/list` / `reso
 | `memory_record_prompt_run` | Persist a real engineering turn synchronously; async worker fills summary & tags |
 | `memory_get_current_project_context` | Aggregate active memories, recent runs, and top tags for a project |
 | `memory_find_similar_work` | Search memories & historical runs by `query`; **omit `project` for cross-project full-history recall** |
-| `memory_get_topic_knowledge` | Browse topics & version chains, or drill down by `topic_id` / `knowledge_series_id` / `topic_key` (**`project` optional**) |
+| `memory_get_topic_knowledge` | Browse topics and complete memory cards, or drill down by `topic_id` / `topic_key` (**`project` optional**) |
 | `memory_summarize_project_activity` | Compress recent project activity by theme clusters and run types |
 | `memory_get_ingest_health` | Audit capture quality, summary/tag coverage, and memory linkage rates |
 | `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | Paginate and inspect raw runs with millisecond-precision durations |
@@ -272,13 +277,12 @@ install -m 755 target/release/shrimp-memory-bin ~/.cargo/bin/shrimp-memory-bin
 ## 📁 Repository Layout
 
 ```text
-shrimp-memory/
+shrimp-memory-rs/
 ├── server/                 # Rust server (Salvo HTTP + MCP + Web Console + SQLite/MySQL storage & workers)
 ├── bin/                    # Capture hook CLI (Codex / Antigravity Stop Hooks)
-├── prompts/                # MCP memory protocol and digest / extraction / dedup prompts
+├── prompts/                # MCP memory protocol and digest / extraction / dedup / topic refinement prompts
 ├── docs/
-│   ├── schema.mysql.sql    # Unified MySQL 8.x database & 8-table initialization DDL
-│   └── assets/             # Documentation preview images
+│   └── schema.mysql.sql    # Eight-table DDL for an explicitly selected MySQL 8.x database
 ├── deploy/server/          # Standalone external-MySQL Docker deployment & Dockerfile
 ├── compose.yaml            # Root quickstart Docker Compose (MySQL 8.4 + Server)
 └── LICENSE                 # MIT License

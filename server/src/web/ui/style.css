@@ -199,3 +199,7 @@ dialog::backdrop { background: rgb(17 38 38 / .48); }
   .metrics > div:nth-child(3) { border-left: 0; }
   .topic-total { display: none; }
 }
+
+/* Complete cards are direct children of a topic. */
+.memory { margin: 0 0 16px; }
+.memory .version-card { width: 100%; }

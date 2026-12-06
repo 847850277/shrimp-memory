@@ -18,7 +18,6 @@ where
         _: &PromptMemoryExtractJobConfig,
         runs: &[PromptRun],
         tags: &[PromptRunTag],
-        _: &[MemoryTopic],
         _: &[PromptMemory],
     ) -> Result<Option<PromptMemoryPoolExtraction>> {
         assert!(runs
@@ -150,7 +149,6 @@ impl PromptMemoryPoolExtractor for YieldingSkipExtractor {
         _: &PromptMemoryExtractJobConfig,
         _: &[PromptRun],
         _: &[PromptRunTag],
-        _: &[MemoryTopic],
         _: &[PromptMemory],
     ) -> Result<Option<PromptMemoryPoolExtraction>> {
         // Allow the other worker to reach the running claim before this one completes.
@@ -495,9 +493,9 @@ fn lightweight_refs_preserve_existing_pool_fingerprints_and_job_boundaries() {
         .collect::<Vec<_>>();
     let config = PromptMemoryExtractJobConfig::default();
     let job = build_prompt_memory_extract_job("project", &refs, &config, Utc::now());
-    // Persisted v4 fingerprints must survive the switch from bodies to references.
+    // Body and reference windows use the same current extraction prompt version.
     let key = format!(
-        "prompt_memory_extract_pool:prompt_memory_extract_v4:project:16:3:8:{}",
+        "prompt_memory_extract_pool:prompt_memory_extract_v5_decoupled:project:16:3:8:{}",
         ids[..16]
             .iter()
             .map(Uuid::to_string)
@@ -674,8 +672,21 @@ async fn full_sweep_drains_multiple_projects_and_regroups_unselected_evidence_in
             return Ok(Some(PromptMemoryPoolExtraction::MergeIntoExisting(
                 PromptMemoryMergeCandidate {
                     prompt_memory_id: memory_id,
-                    source_prompt_run_ids: a[..3].to_vec(),
-                    source_prompt_run_tag_ids: vec![],
+                    candidate: PromptMemoryCandidate {
+                        id: Uuid::new_v4(),
+                        scope_key: "scope".into(),
+                        project: Some("a".into()),
+                        title: "Fact".into(),
+                        prompt: "Instruction".into(),
+                        rationale: None,
+                        remark: None,
+                        source_prompt_run_ids: a[..3].to_vec(),
+                        source_prompt_run_tag_ids: vec![],
+                        confidence: None,
+                        metadata: json!({}),
+                        created_at: Utc::now(),
+                    },
+                    expected_revision_no: 1,
                     reason: None,
                     confidence: None,
                 },

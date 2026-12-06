@@ -46,11 +46,8 @@ pub(super) fn prompt_memory(r: &Row<'_>) -> rusqlite::Result<PromptMemory> {
     Ok(PromptMemory {
         id,
         topic_id: optional_parsed(r, "topic_id")?,
-        knowledge_series_id: optional_parsed(r, "knowledge_series_id")?.or(Some(id)),
-        version_no: r.get::<_, u32>("version_no")?.max(1),
-        previous_version_id: optional_parsed(r, "previous_version_id")?,
-        relation_type: normalize_relation_type(Some(&r.get::<_, String>("relation_type")?)),
-        related_memory_id: optional_parsed(r, "related_memory_id")?,
+        revision_no: r.get::<_, u32>("revision_no")?.max(1),
+        updated_at: r.get("updated_at")?,
         environment: normalize_environment(r.get::<_, Option<String>>("environment")?.as_deref()),
         fact_time: r.get("fact_time")?,
         verification_status: normalize_verification_status(Some(

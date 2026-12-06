@@ -159,12 +159,8 @@ async fn sqlite_file_reopens_service_writes_and_routes_share_governance_and_evid
         for n in [1, 2] {
             let mut m = sample_prompt_memory(uid(n), "project/editor/raw", "编辑器", "结论");
             m.project = Some("editor".into());
-            m.knowledge_series_id = Some(uid(1));
-            m.version_no = n as u32;
-            if n == 2 {
-                m.relation_type = "version_update".into();
-                m.previous_version_id = Some(uid(1));
-            }
+            m.revision_no = n as u32;
+            if n == 2 {}
             service
                 .save_prompt_memory_with_source_bindings(m, vec![uid(50)], vec![t.id], true)
                 .await?;
@@ -198,9 +194,7 @@ async fn sqlite_file_reopens_service_writes_and_routes_share_governance_and_evid
     let view = routes
         .json(Method::GET, tree, None, &[], StatusCode::OK)
         .await;
-    let versions = view["topics"][0]["series"][0]["versions"]
-        .as_array()
-        .unwrap();
+    let versions = view["topics"][0]["memories"].as_array().unwrap();
     assert_eq!(versions.len(), 2);
     assert!(versions
         .iter()
@@ -325,8 +319,7 @@ async fn sqlite_mcp_recall_union_finds_old_versions_and_keeps_project_heads_isol
     ] {
         let mut m = sample_prompt_memory(uid(n), "old/principles", "原则", body);
         m.project = Some(owner.into());
-        m.knowledge_series_id = Some(uid(1));
-        m.version_no = version;
+        m.revision_no = version;
         m.metadata = json!({"topic_key":"Project Principles"});
         m.created_at = old + ChronoDuration::seconds(n as i64);
         if n == 2 {
@@ -366,9 +359,7 @@ async fn sqlite_mcp_recall_union_finds_old_versions_and_keeps_project_heads_isol
             .filter(|v| v["prompt_memory"]["project"] == "finance")
             .collect();
         assert_eq!(finance[0]["prompt_memory"]["id"], json!(uid(2)));
-        assert!(finance[0]["match_reasons"]
-            .to_string()
-            .contains("最新版本 v2"));
+        assert!(!finance[0]["match_reasons"].to_string().contains("版本"));
         if expected_hits == 3 {
             assert!(hits
                 .iter()
@@ -385,7 +376,7 @@ async fn sqlite_mcp_recall_union_finds_old_versions_and_keeps_project_heads_isol
             search_terms: vec!["持有准则".into()],
         })
         .await?;
-    assert_eq!(tip[0].1, 2);
+    assert_eq!(tip[0].id, uid(1));
     let key=routes.rpc("tools/call",json!({"name":"memory_get_topic_knowledge","arguments":{"topic_key":"project-principles","limit":3}}),&[],StatusCode::OK).await;
     assert_eq!(key["result"]["structuredContent"]["knowledge_count"], 3);
     Ok(())

@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
-use super::{governance, jobs, limit, rows, timestamp, SqliteStore};
+use super::{governance, jobs, limit, rows, timestamp, topic_refine, SqliteStore};
 use crate::{
     domain::{
         governance::{CurateMemory, MergeTopics, TopicMergeResult},
@@ -85,8 +85,38 @@ impl TimelineWriteStore for SqliteStore {
         .await
     }
 
-    async fn find_memory_topics_for_extraction(&self, project: &str) -> Result<Vec<MemoryTopic>> {
-        self.fetch(MemoryTopicReadQuery::for_project_extraction(project))
+    async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>> {
+        self.fetch(MemoryTopicReadQuery::for_project_catalog(project))
+            .await
+    }
+
+    async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>> {
+        self.run(topic_refine::projects).await
+    }
+    async fn find_unclassified_prompt_memories(
+        &self,
+        project: &str,
+        limit: u64,
+    ) -> Result<Vec<PromptMemory>> {
+        let project = project.to_owned();
+        self.run(move |db| topic_refine::memories(db, &project, limit.clamp(1, 100)))
+            .await
+    }
+    async fn find_memory_topic_counts(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::HashMap<Uuid, u64>> {
+        let project = project.to_owned();
+        self.run(move |db| topic_refine::counts(db, &project)).await
+    }
+    async fn bind_prompt_memory_topics(
+        &self,
+        project: &str,
+        assignments: &[crate::storage::PromptMemoryTopicAssignment],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        let project = project.to_owned();
+        let assignments = assignments.to_vec();
+        self.write(move |db| topic_refine::bind(db, &project, &assignments))
             .await
     }
 
@@ -99,15 +129,10 @@ impl TimelineWriteStore for SqliteStore {
 
     async fn insert_prompt_memory(&self, memory: &PromptMemory) -> Result<Option<Uuid>> {
         const SQL: &str = "INSERT INTO prompt_memories (
-            id, topic_id, knowledge_series_id, version_no, previous_version_id, relation_type, related_memory_id, environment, fact_time,
-            verification_status, scope_key, project, title, prompt, rationale, remark, status, invalid_at, superseded_by, metadata, created_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                updated_at = CASE WHEN (topic_id IS NULL AND excluded.topic_id IS NOT NULL)
-                    OR (knowledge_series_id IS NULL AND excluded.knowledge_series_id IS NOT NULL)
-                    THEN utc_now() ELSE updated_at END,
-                topic_id = coalesce(topic_id, excluded.topic_id),
-                knowledge_series_id = coalesce(knowledge_series_id, excluded.knowledge_series_id)
+            id, topic_id, revision_no, environment, fact_time,
+            verification_status, scope_key, project, title, prompt, rationale, remark, status, invalid_at, superseded_by, metadata, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(id) DO UPDATE SET id = id
             RETURNING topic_id";
         let memory = memory.clone();
         self.write(move |db| {
@@ -117,11 +142,7 @@ impl TimelineWriteStore for SqliteStore {
                 params![
                     memory.id.to_string(),
                     topic.map(|v| v.to_string()),
-                    memory.knowledge_series_id.map(|v| v.to_string()),
-                    memory.version_no.max(1),
-                    memory.previous_version_id.map(|v| v.to_string()),
-                    normalize_relation_type(Some(&memory.relation_type)),
-                    memory.related_memory_id.map(|v| v.to_string()),
+                    memory.revision_no,
                     normalize_environment(memory.environment.as_deref()),
                     memory.fact_time.map(timestamp),
                     normalize_verification_status(Some(&memory.verification_status)),
@@ -135,7 +156,8 @@ impl TimelineWriteStore for SqliteStore {
                     memory.invalid_at.map(timestamp),
                     memory.superseded_by.map(|v| v.to_string()),
                     memory.metadata.to_string(),
-                    timestamp(memory.created_at)
+                    timestamp(memory.created_at),
+                    timestamp(memory.updated_at)
                 ],
                 |r| r.get(0),
             )?;
@@ -147,6 +169,58 @@ impl TimelineWriteStore for SqliteStore {
         .await
     }
 
+    async fn update_prompt_memory_in_place(
+        &self,
+        expected: &PromptMemory,
+        candidate: Option<&PromptMemoryCandidate>,
+        run_ids: &[Uuid],
+        tag_ids: &[Uuid],
+    ) -> Result<PromptMemory> {
+        let candidate = candidate.cloned();
+        let expected = expected.clone();
+        let run_ids = run_ids.to_vec();
+        let tag_ids = tag_ids.to_vec();
+        let role = if candidate.is_some() {
+            "update"
+        } else {
+            "confirmation"
+        };
+        self.write(move |db| {
+            let current = db.query_row("SELECT * FROM prompt_memories WHERE id=?",
+                [expected.id.to_string()], rows::prompt_memory).optional()?.ok_or_else(|| anyhow::anyhow!("target memory missing"))?;
+            anyhow::ensure!(current.revision_no == expected.revision_no && current.project == expected.project,
+                "revision conflict or project changed");
+            let next = current.next_revision(candidate.as_ref())?;
+            let changed = db.execute("UPDATE prompt_memories SET title=?, prompt=?, rationale=?, remark=?,
+                environment=?, fact_time=?, verification_status=?, metadata=?, revision_no=?, updated_at=?
+                WHERE id=? AND revision_no=? AND project IS ? AND status='active' AND invalid_at IS NULL",
+                params![next.title, next.prompt, next.rationale, next.remark, next.environment,
+                    next.fact_time.map(timestamp), next.verification_status, next.metadata.to_string(), next.revision_no,
+                    timestamp(next.updated_at), expected.id.to_string(), expected.revision_no, expected.project])?;
+            anyhow::ensure!(changed == 1, "revision conflict or target moved/inactive");
+            for id in &run_ids {
+                let project: Option<Option<String>> = db.query_row("SELECT project FROM prompt_runs WHERE id=?",
+                    [id.to_string()], |r| r.get(0)).optional()?;
+                anyhow::ensure!(project.as_ref() == Some(&next.project), "source run missing or project mismatch");
+                let source_id = deterministic_prompt_memory_source_id(next.id, *id);
+                db.execute("INSERT INTO prompt_memory_sources (id,prompt_memory_id,prompt_run_id,project,relation_role,created_at)
+                    VALUES (?,?,?,?,?,?) ON CONFLICT(prompt_memory_id,prompt_run_id) DO NOTHING",
+                    params![source_id.to_string(), next.id.to_string(), id.to_string(), next.project, role, timestamp(next.updated_at)])?;
+                db.execute("UPDATE prompt_runs SET prompt_memory_id=coalesce(prompt_memory_id,?), memory_extracted_at=? WHERE id=?",
+                    params![next.id.to_string(), timestamp(next.updated_at), id.to_string()])?;
+            }
+            for id in &tag_ids {
+                let tag: Option<(Option<String>, String)> = db.query_row("SELECT project,prompt_run_id FROM prompt_run_tags WHERE id=?",
+                    [id.to_string()], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+                anyhow::ensure!(tag.as_ref().is_some_and(|(project,run)| project == &next.project && run_ids.iter().any(|id| id.to_string() == *run)),
+                    "source tag missing or outside selected project/runs");
+                db.execute("UPDATE prompt_run_tags SET prompt_memory_id=coalesce(prompt_memory_id,?) WHERE id=?",
+                    params![next.id.to_string(), id.to_string()])?;
+            }
+            Ok(next)
+        }).await
+    }
+
     async fn update_prompt_memory_lifecycle(
         &self,
         id: Uuid,
@@ -154,7 +228,7 @@ impl TimelineWriteStore for SqliteStore {
         invalid_at: DateTime<Utc>,
         superseded_by: Option<Uuid>,
     ) -> Result<()> {
-        const SQL: &str = "UPDATE prompt_memories SET status = ?, invalid_at = ?, superseded_by = ?, updated_at = utc_now() WHERE id = ?";
+        const SQL: &str = "UPDATE prompt_memories SET status = ?, invalid_at = ?, superseded_by = ?, revision_no = revision_no + 1, updated_at = utc_now() WHERE id = ?";
         let status = status.to_owned();
         self.write(move |db| {
             db.execute(
@@ -598,12 +672,11 @@ impl TimelineWriteStore for SqliteStore {
             topic_key: None,
             id: None,
             topic_id: None,
-            knowledge_series_id: None,
             scope_key: None,
             project: Some(project.into()),
             status: Some("active".into()),
             include_inactive: false,
-            limit: count.clamp(1, 300),
+            limit: count.max(1),
         })
         .await
     }

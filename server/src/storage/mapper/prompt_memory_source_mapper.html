@@ -8,7 +8,7 @@
             prompt_memory_id VARCHAR(36) NOT NULL COMMENT '知识点主键',
             prompt_run_id VARCHAR(36) NOT NULL COMMENT '来源执行记录主键',
             project VARCHAR(128) NULL COMMENT '所属项目快照',
-            relation_role VARCHAR(32) NOT NULL DEFAULT 'evidence' COMMENT '来源角色：evidence / confirmation / conflict',
+            relation_role VARCHAR(32) NOT NULL DEFAULT 'evidence' COMMENT '来源角色：evidence / confirmation / update',
             created_at DATETIME(6) NOT NULL COMMENT '关联创建时间',
             UNIQUE KEY uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id),
             KEY idx_prompt_memory_sources_run (prompt_run_id),

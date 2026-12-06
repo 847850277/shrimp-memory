@@ -82,6 +82,21 @@ impl PromptMemoryMapper {
         rbatis::impled!()
     }
 
+    pub(crate) async fn unclassified(
+        rb: &dyn rbatis::executor::Executor,
+        project: &str,
+        limit: u64,
+    ) -> Result<Vec<PromptMemoryRowModel>, rbatis::Error> {
+        rbatis::impled!()
+    }
+
+    pub(crate) async fn lock_card(
+        rb: &dyn rbatis::executor::Executor,
+        id: &str,
+    ) -> Result<Vec<PromptMemoryRowModel>, rbatis::Error> {
+        rbatis::impled!()
+    }
+
     pub(crate) async fn topic_key_page(
         rb: &dyn rbatis::executor::Executor,
         query: &PromptMemoryReadQuery,

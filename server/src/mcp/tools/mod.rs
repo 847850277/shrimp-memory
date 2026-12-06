@@ -41,6 +41,20 @@ pub(crate) struct McpToolRegistry {
     tools: Vec<Arc<dyn McpTool>>,
 }
 
+pub(crate) fn is_read_only_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "memory_get_current_project_context"
+            | "memory_find_similar_work"
+            | "memory_get_topic_knowledge"
+            | "memory_summarize_project_activity"
+            | "memory_get_ingest_health"
+            | "memory_list_project_prompt_runs"
+            | "memory_get_prompt_run_detail"
+            | "memory_list_prompt_run_tags"
+    )
+}
+
 impl McpToolRegistry {
     /// 构造默认工具集合。
     pub(crate) fn new() -> Self {
@@ -74,6 +88,9 @@ impl McpToolRegistry {
         name: &str,
         arguments: Option<Value>,
     ) -> CallToolResult {
+        if state.config.mcp_read_only && !is_read_only_tool(name) {
+            return common::error_result("MCP_READ_ONLY=true: write tools are disabled");
+        }
         let Some(tool) = self
             .tools
             .iter()

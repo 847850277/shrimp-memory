@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use super::{deterministic_memory_topic_id, fallback_topic_key, MemoryTopic, PromptMemory};
+use super::{deterministic_memory_topic_id, MemoryTopic, PromptMemory, UNCLASSIFIED_TOPIC_KEY};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(crate) struct ProjectStats {
@@ -25,23 +25,17 @@ pub(crate) struct SourceRun {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct TreeVersion {
+pub(crate) struct TreeMemory {
     #[serde(flatten)]
     pub memory: PromptMemory,
     pub sources: Vec<SourceRun>,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct TreeSeries {
-    pub knowledge_series_id: Uuid,
-    pub versions: Vec<TreeVersion>,
-}
-
-#[derive(Clone, Debug, Serialize)]
 pub(crate) struct TreeTopic {
     #[serde(flatten)]
     pub topic: MemoryTopic,
-    pub series: Vec<TreeSeries>,
+    pub memories: Vec<TreeMemory>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -60,9 +54,12 @@ impl ProjectTree {
         query: &str,
     ) -> Self {
         let mut topics: BTreeMap<_, _> = topics.into_iter().map(|t| (t.id, t)).collect();
-        let mut series_by_topic = HashMap::<Uuid, BTreeMap<Uuid, Vec<TreeVersion>>>::new();
-        for m in memories {
-            let key = fallback_topic_key(m.metadata["topic_key"].as_str(), &m.scope_key);
+        let mut memories_by_topic = HashMap::<Uuid, Vec<TreeMemory>>::new();
+        for mut m in memories {
+            if let Some(metadata) = m.metadata.as_object_mut() {
+                metadata.remove("history");
+            }
+            let key = UNCLASSIFIED_TOPIC_KEY.to_string();
             let topic_id = m
                 .topic_id
                 .unwrap_or_else(|| deterministic_memory_topic_id(project, &key));
@@ -70,27 +67,19 @@ impl ProjectTree {
                 id: topic_id,
                 project: project.into(),
                 topic_key: key.clone(),
-                title: m
-                    .metadata
-                    .get("topic_title")
-                    .and_then(|s| s.as_str())
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or(&key)
-                    .into(),
+                title: "待归类".into(),
                 description: None,
                 status: "active".into(),
-                metadata: serde_json::json!({}),
+                metadata: serde_json::json!({"virtual":true}),
                 created_at: m.created_at,
             });
             let mut evidence = sources.remove(&m.id).unwrap_or_default();
             evidence.sort_by_key(|r| (r.created_at, r.id));
             evidence.dedup_by_key(|r| r.id);
-            series_by_topic
+            memories_by_topic
                 .entry(topic_id)
                 .or_default()
-                .entry(m.knowledge_series_id.unwrap_or(m.id))
-                .or_default()
-                .push(TreeVersion {
+                .push(TreeMemory {
                     memory: m,
                     sources: evidence,
                 });
@@ -105,35 +94,22 @@ impl ProjectTree {
             let topic_matches = matches(&topic.topic_key)
                 || matches(&topic.title)
                 || topic.description.as_deref().is_some_and(matches);
-            let mut series = Vec::new();
-            for (series_id, mut versions) in series_by_topic.remove(&id).unwrap_or_default() {
-                if !topic_matches
-                    && !versions.iter().any(|v| {
-                        let m = &v.memory;
-                        [
-                            &m.title,
-                            &m.prompt,
-                            &m.scope_key,
-                            &m.status,
-                            &m.verification_status,
-                            m.remark.as_deref().unwrap_or(""),
-                            m.environment.as_deref().unwrap_or(""),
-                        ]
-                        .into_iter()
-                        .any(matches)
-                            || v.sources.iter().any(|s| matches(&s.summary))
-                    })
-                {
-                    continue;
-                }
-                versions.sort_by_key(|v| (v.memory.version_no, v.memory.created_at, v.memory.id));
-                series.push(TreeSeries {
-                    knowledge_series_id: series_id,
-                    versions,
-                });
-            }
-            if topic_matches || !series.is_empty() {
-                result.push(TreeTopic { topic, series });
+            let mut memories = memories_by_topic.remove(&id).unwrap_or_default();
+            memories.retain(|v| {
+                topic_matches
+                    || [
+                        &v.memory.title,
+                        &v.memory.prompt,
+                        &v.memory.scope_key,
+                        v.memory.remark.as_deref().unwrap_or(""),
+                    ]
+                    .into_iter()
+                    .any(matches)
+                    || v.sources.iter().any(|s| matches(&s.summary))
+            });
+            memories.sort_by_key(|v| std::cmp::Reverse((v.memory.updated_at, v.memory.id)));
+            if topic_matches || !memories.is_empty() {
+                result.push(TreeTopic { topic, memories });
             }
         }
         result.sort_by(|a, b| {

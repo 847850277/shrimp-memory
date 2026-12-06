@@ -1,4 +1,7 @@
-use std::{collections::HashSet, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+};
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
@@ -8,8 +11,8 @@ use uuid::Uuid;
 use crate::{
     config::StorageConfig,
     domain::{
-        MemoryTopic, PromptMemory, PromptMemoryExtractJob, PromptMemorySource, PromptRun,
-        PromptRunDigestJob, PromptRunTag,
+        MemoryTopic, PromptMemory, PromptMemoryCandidate, PromptMemoryExtractJob,
+        PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
     },
 };
 
@@ -53,6 +56,14 @@ impl From<&PromptRun> for PromptRunPoolRef {
     }
 }
 
+/// A classification decision is applied only while the same card revision is unclassified.
+#[derive(Clone, Debug)]
+pub struct PromptMemoryTopicAssignment {
+    pub memory_id: Uuid,
+    pub expected_revision_no: u32,
+    pub topic: MemoryTopic,
+}
+
 #[async_trait]
 pub trait TimelineWriteStore: Send + Sync {
     async fn bootstrap(&self) -> Result<()>;
@@ -67,9 +78,30 @@ pub trait TimelineWriteStore: Send + Sync {
     ) -> Result<Vec<MemoryTopic>>;
     /// Complete project catalog, including archived aliases needed to resolve merges.
     /// Unlike the display list, this must not truncate redirect chains.
-    async fn find_memory_topics_for_extraction(&self, project: &str) -> Result<Vec<MemoryTopic>>;
+    async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>>;
+    async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>>;
+    async fn find_unclassified_prompt_memories(
+        &self,
+        project: &str,
+        limit: u64,
+    ) -> Result<Vec<PromptMemory>>;
+    async fn find_memory_topic_counts(&self, project: &str) -> Result<HashMap<Uuid, u64>>;
+    /// Returns actual persisted topic IDs. Does not change card content, revision or activity time.
+    async fn bind_prompt_memory_topics(
+        &self,
+        project: &str,
+        assignments: &[PromptMemoryTopicAssignment],
+    ) -> Result<Vec<(Uuid, Uuid)>>;
     async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>>;
     async fn insert_prompt_memory(&self, prompt_memory: &PromptMemory) -> Result<Option<Uuid>>;
+    /// CAS the complete card and bind evidence/runs/tags in one transaction.
+    async fn update_prompt_memory_in_place(
+        &self,
+        expected: &PromptMemory,
+        candidate: Option<&PromptMemoryCandidate>,
+        run_ids: &[Uuid],
+        tag_ids: &[Uuid],
+    ) -> Result<PromptMemory>;
     async fn update_prompt_memory_lifecycle(
         &self,
         prompt_memory_id: Uuid,

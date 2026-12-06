@@ -30,15 +30,11 @@ fn mysql_text(column_type: ColumnType, value: Option<&str>) -> Value {
 }
 
 fn memory(topic_id: Option<Uuid>) -> PromptMemory {
-    let row: PromptMemoryRowModel = rbs::from_value(
-        rbs::to_value(serde_json::json!({
+    let row: PromptMemoryRowModel = serde_json::from_value(serde_json::json!({
             "id": Uuid::new_v4(), "topic_id": topic_id, "project": "demo",
             "scope_key": "demo/a", "title": "标题", "prompt": "正文",
-            "status": "active", "metadata": "{}", "created_at": "2026-06-15 12:00:00.000000"
-        }))
-        .unwrap(),
-    )
-    .unwrap();
+            "status": "active", "revision_no":1, "updated_at":"2026-06-15 12:00:00.000000", "metadata": "{}", "created_at": "2026-06-15 12:00:00.000000"
+        })).unwrap();
     row.into_domain().unwrap()
 }
 

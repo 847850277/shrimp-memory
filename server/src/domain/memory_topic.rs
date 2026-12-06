@@ -1,3 +1,4 @@
+pub(crate) const UNCLASSIFIED_TOPIC_KEY: &str = "unclassified";
 use chrono::{DateTime, Utc};
 use serde::Serialize;
 use serde_json::Value;
@@ -5,7 +6,7 @@ use uuid::Uuid;
 
 /// 记忆话题对象。
 ///
-/// 同一话题下可以包含多条并列知识点、演进版本链以及冲突记录；
+/// 同一话题下包含多张独立、完整、可原地更新的知识卡片；
 /// “话题相同”不代表“内容重复”。
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct MemoryTopic {

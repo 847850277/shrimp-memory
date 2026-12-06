@@ -262,13 +262,6 @@ impl TimelineReadStore for RecordingTimelineStore {
                             && m.invalid_at.is_none()
                     })
                     .collect();
-                let mut heads = HashMap::new();
-                for m in &active {
-                    let v = heads
-                        .entry((m.project.as_deref(), m.knowledge_series_id.unwrap_or(m.id)))
-                        .or_insert(0_u32);
-                    *v = (*v).max(m.version_no);
-                }
                 let mut rows: Vec<_> = active
                     .into_iter()
                     .filter(|m| {
@@ -276,29 +269,14 @@ impl TimelineReadStore for RecordingTimelineStore {
                             .as_ref()
                             .is_none_or(|id| *id == m.id.to_string())
                     })
-                    .map(|m| {
-                        (
-                            m,
-                            heads[&(m.project.as_deref(), m.knowledge_series_id.unwrap_or(m.id))],
-                        )
-                    })
                     .collect();
-                rows.sort_by_cached_key(|(m, latest)| {
-                    let priority = q.context_order.then(|| {
-                        (
-                            m.version_no == *latest,
-                            crate::domain::verification_rank(&m.verification_status),
-                            m.version_no,
-                        )
-                    });
-                    std::cmp::Reverse((priority, m.created_at, m.id))
-                });
+                rows.sort_by_key(|m| std::cmp::Reverse((m.updated_at, m.id)));
                 if q.context_order || q.memory_id.is_some() || q.search_terms.is_empty() {
                     rows.truncate(q.limit as usize);
                 } else {
                     let mut hits: Vec<_> = rows
                         .iter()
-                        .filter_map(|(m, _)| {
+                        .filter_map(|m| {
                             s.memory_keyword_priority(m, &q.search_terms)
                                 .map(|priority| (priority, m.id))
                         })
@@ -309,13 +287,11 @@ impl TimelineReadStore for RecordingTimelineStore {
                         .into_iter()
                         .take(q.keyword_limit() as usize)
                         .map(|(_, id)| id)
-                        .chain(rows.iter().take(q.limit as usize).map(|(m, _)| m.id))
+                        .chain(rows.iter().take(q.limit as usize).map(|m| m.id))
                         .collect();
-                    rows.retain(|(m, _)| ids.contains(&m.id));
+                    rows.retain(|m| ids.contains(&m.id));
                 }
-                TimelineReadResult::RecallMemories(
-                    rows.into_iter().map(|(m, v)| (m.clone(), v)).collect(),
-                )
+                TimelineReadResult::RecallMemories(rows.into_iter().cloned().collect())
             }
             TimelineReadQuery::ProjectStats => TimelineReadResult::ProjectStats(s.project_stats()),
             TimelineReadQuery::ProjectTree {
@@ -354,9 +330,6 @@ impl TimelineReadStore for RecordingTimelineStore {
                             && q.topic_id
                                 .as_ref()
                                 .is_none_or(|id| m.topic_id.is_some_and(|t| *id == t.to_string()))
-                            && q.knowledge_series_id.as_ref().is_none_or(|id| {
-                                *id == m.knowledge_series_id.unwrap_or(m.id).to_string()
-                            })
                             && (q.include_inactive
                                 || (m.status == "active" && m.invalid_at.is_none()))
                             && q.topic_key.as_ref().is_none_or(|key| {
@@ -377,7 +350,7 @@ impl TimelineReadStore for RecordingTimelineStore {
                             })
                     })
                     .collect();
-                memories.sort_by_key(|m| std::cmp::Reverse((m.created_at, m.id)));
+                memories.sort_by_key(|m| std::cmp::Reverse((m.updated_at, m.id)));
                 TimelineReadResult::PromptMemories(
                     memories
                         .into_iter()
@@ -519,22 +492,14 @@ pub(super) fn fixture() -> Arc<RecordingTimelineStore> {
         let mut m = sample_prompt_memory(uid(n), "project/demo/transport", title, body);
         m.topic_id = Some(topic_id);
         if n == 2 {
-            m.knowledge_series_id = Some(uid(1));
-            m.previous_version_id = Some(uid(1));
-            m.related_memory_id = Some(uid(1));
-            m.relation_type = "version_update".into();
-            m.version_no = 2;
+            m.revision_no = 2;
             m.verification_status = "verified_production".into();
         } else if n == 3 {
-            m.version_no = 19;
+            m.revision_no = 19;
             m.verification_status = "verified_local".into();
-            m.relation_type = "parallel".into();
-            m.related_memory_id = Some(uid(1));
         } else if n == 4 {
             m.status = "deprecated".into();
             m.invalid_at = Some(Utc::now());
-            m.relation_type = "conflict".into();
-            m.related_memory_id = Some(uid(1));
         } else if n == 5 {
             m.project = Some("other".into());
         }
@@ -648,7 +613,6 @@ async fn manual_curation_is_partial_idempotent_and_validates_replacements() {
             .count(),
         1
     );
-    assert_eq!(s.saved_prompt_memories[1].previous_version_id, Some(uid(1)));
     assert_eq!(s.prompt_memory_sources.len(), 2);
 }
 
@@ -695,7 +659,6 @@ async fn merge_validates_all_sources_moves_history_and_archives_only_same_projec
     assert!(s.saved_prompt_memories[..4]
         .iter()
         .all(|m| m.topic_id == Some(once.target_topic_id)));
-    assert_eq!(s.saved_prompt_memories[1].previous_version_id, Some(uid(1)));
     assert_eq!(s.saved_prompt_memories[3].status, "deprecated");
     let target = s
         .memory_topics
@@ -722,7 +685,7 @@ async fn merge_validates_all_sources_moves_history_and_archives_only_same_projec
 }
 
 #[tokio::test]
-async fn recall_only_promotes_relevant_active_series_heads_and_verified_facts() {
+async fn recall_ranks_semantic_relevance_and_activity_without_legacy_qualifiers() {
     let store = fixture();
     let registry = crate::mcp::McpToolRegistry::new();
     let state = app(&store, None);
@@ -737,10 +700,10 @@ async fn recall_only_promotes_relevant_active_series_heads_and_verified_facts() 
         .unwrap();
     let hits = result["similar_prompt_memories"].as_array().unwrap();
     assert_eq!(hits.len(), 2);
-    assert_eq!(hits[0]["prompt_memory"]["id"], json!(uid(2)));
+    assert_eq!(hits[0]["prompt_memory"]["id"], json!(uid(1)));
     assert!(hits[0]["similarity_score"].as_f64() > hits[1]["similarity_score"].as_f64());
-    let why = hits[0]["match_reasons"].to_string();
-    assert!(why.contains("最新版本 v2") && why.contains("线上验证"));
+    let why = hits[1]["match_reasons"].to_string();
+    assert!(!why.contains("版本") && !why.contains("线上验证"));
     {
         let mut s = store.state.lock().unwrap();
         for (i, status) in [
@@ -760,7 +723,8 @@ async fn recall_only_promotes_relevant_active_series_heads_and_verified_facts() 
                 "crystalledger",
             );
             m.verification_status = status.into();
-            m.knowledge_series_id = None;
+            m.environment = Some(format!("legacy-only-environment-{i}"));
+            m.updated_at = Utc::now() - ChronoDuration::days(i as i64);
             s.saved_prompt_memories.push(m);
         }
     }
@@ -773,25 +737,15 @@ async fn recall_only_promotes_relevant_active_series_heads_and_verified_facts() 
         .await
         .structured_content
         .unwrap();
-    let order: Vec<_> = result["similar_prompt_memories"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|h| h["prompt_memory"]["verification_status"].as_str().unwrap())
-        .collect();
-    assert_eq!(
-        order,
-        [
-            "verified_production",
-            "verified_local",
-            "deployed_unverified",
-            "implemented_local",
-            "planned"
-        ]
-    );
-    assert!(result["similar_prompt_memories"][1]["match_reasons"]
-        .to_string()
-        .contains("本地验证"));
+    let hits = result["similar_prompt_memories"].as_array().unwrap();
+    let order: Vec<_> = hits.iter().map(|h| h["prompt_memory"]["id"].clone()).collect();
+    assert_eq!(order, (100..105).map(|id| json!(uid(id))).collect::<Vec<_>>());
+    for h in hits {
+        for field in ["environment", "fact_time", "verification_status"] {
+            assert!(h["prompt_memory"].get(field).is_none());
+        }
+        assert!(!h["match_reasons"].to_string().contains("验证"));
+    }
     let context = registry
         .call(
             state,
@@ -806,7 +760,8 @@ async fn recall_only_promotes_relevant_active_series_heads_and_verified_facts() 
         .unwrap();
     let position = |n| items.iter().position(|m| m["id"] == json!(uid(n))).unwrap();
     assert!(position(2) < position(1));
-    assert!(position(104) < position(103));
+    assert!(position(100) < position(104));
+    assert!(items.iter().all(|m| m.get("verification_status").is_none()));
 }
 
 #[tokio::test]
@@ -854,56 +809,6 @@ async fn extraction_finishing_after_two_merges_writes_the_current_topic() {
             .unwrap()
             .status,
         "archived"
-    );
-}
-
-#[tokio::test]
-async fn recall_scan_limit_does_not_relabel_an_older_active_version_as_latest() {
-    let store = fixture();
-    let now = Utc::now();
-    {
-        let mut s = store.state.lock().unwrap();
-        let old = &mut s.saved_prompt_memories[0];
-        old.version_no = 2;
-        old.created_at = now + ChronoDuration::hours(1);
-        let head = &mut s.saved_prompt_memories[1];
-        head.version_no = 3;
-        head.created_at = now - ChronoDuration::days(1);
-        let mut inactive = head.clone();
-        inactive.id = uid(99);
-        inactive.version_no = 4;
-        inactive.status = "rejected".into();
-        inactive.invalid_at = Some(now);
-        s.saved_prompt_memories.push(inactive);
-    }
-    let state = app(&store, None);
-    let registry = crate::mcp::McpToolRegistry::new();
-    let search = registry
-        .call(
-            state.clone(),
-            "memory_find_similar_work",
-            Some(json!({"project":PROJECT,"query":"latency","limit":1})),
-        )
-        .await
-        .structured_content
-        .unwrap();
-    let output = &search["similar_prompt_memories"][0];
-    assert_eq!(search["analyzed_prompt_memory_count"], 1);
-    assert_eq!(output["prompt_memory"]["id"], json!(uid(1)));
-    assert!(output["match_reasons"].to_string().contains("已有 v3"));
-    assert!(!output["match_reasons"].to_string().contains("最新版本"));
-    let context = registry
-        .call(
-            state,
-            "memory_get_current_project_context",
-            Some(json!({"project":PROJECT,"limit":1})),
-        )
-        .await
-        .structured_content
-        .unwrap();
-    assert_eq!(
-        context["project_context"]["active_prompt_memories"][0]["id"],
-        json!(uid(2))
     );
 }
 

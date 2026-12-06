@@ -10,8 +10,8 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        normalize_topic_key, verification_rank, MemoryTopic,
-        PromptMemory, PromptMemorySource, PromptRun, PromptRunTag,
+        normalize_topic_key, MemoryTopic, PromptMemory, PromptMemorySource,
+        PromptRun, PromptRunTag,
     },
     mcp::protocol::{CallToolResult, ToolDefinition},
     storage::{
@@ -33,13 +33,13 @@ use super::{
 /// 列出某个项目下最近的 prompt run。
 pub(crate) struct ListProjectPromptRunsTool;
 
-/// 聚合当前项目上下文，返回话题-知识点-版本视图、最近主线和高频主题。
+/// 聚合当前项目上下文，返回话题与完整记忆卡片、最近主线和高频主题。
 pub(crate) struct GetCurrentProjectContextTool;
 
 /// 根据当前问题查找最像的话题知识点及历史工作记录。
 pub(crate) struct FindSimilarWorkTool;
 
-/// 按话题或知识点系列查看完整版本演进、冲突记录与来源 runs。
+/// 按话题查看完整记忆卡片、适用条件与来源 runs。
 pub(crate) struct GetTopicKnowledgeTool;
 
 /// 汇总项目最近活动，按主题和 run 类型压缩成高层视图。
@@ -89,7 +89,6 @@ struct GetTopicKnowledgeRequest {
     pub project: Option<String>,
     pub topic_key: Option<String>,
     pub topic_id: Option<Uuid>,
-    pub knowledge_series_id: Option<Uuid>,
     pub include_inactive: Option<bool>,
     pub limit: Option<u64>,
 }
@@ -149,30 +148,17 @@ struct PromptMemoryRecallItem {
     pub topic_id: Option<Uuid>,
     pub topic_key: Option<String>,
     pub topic_title: Option<String>,
-    pub knowledge_series_id: Option<Uuid>,
-    pub version_no: u32,
-    pub previous_version_id: Option<Uuid>,
-    pub relation_type: String,
-    pub related_memory_id: Option<Uuid>,
-    pub environment: Option<String>,
-    pub fact_time: Option<chrono::DateTime<chrono::Utc>>,
-    pub verification_status: String,
+    pub revision_no: u32,
     pub status: String,
     pub scope_key: String,
     pub title: String,
+    pub prompt: String,
     pub prompt_summary: String,
+    pub updated_at: chrono::DateTime<chrono::Utc>,
     pub rationale: Option<String>,
     pub remark: Option<String>,
     pub source_run_ids: Vec<Uuid>,
     pub created_at: chrono::DateTime<chrono::Utc>,
-}
-
-#[derive(Clone, Debug, Serialize)]
-struct KnowledgeSeriesView {
-    pub knowledge_series_id: Uuid,
-    pub latest_version_no: u32,
-    pub versions: Vec<PromptMemoryRecallItem>,
-    pub related_conflicts: Vec<PromptMemoryRecallItem>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -182,7 +168,7 @@ struct TopicKnowledgeGroup {
     pub topic_key: String,
     pub topic_title: String,
     pub description: Option<String>,
-    pub knowledge_series: Vec<KnowledgeSeriesView>,
+    pub memories: Vec<PromptMemoryRecallItem>,
 }
 
 #[derive(Serialize)]
@@ -618,7 +604,7 @@ impl McpTool for GetCurrentProjectContextTool {
             })
             .await?
             .into_iter()
-            .map(|(memory, _)| memory)
+            .map(|memory| memory)
             .collect();
         let memory_sources =
             fetch_project_prompt_memory_sources(state.clone(), &request.project, 1_000).await?;
@@ -783,11 +769,7 @@ impl McpTool for FindSimilarWorkTool {
                 context_order: false,
             })
             .await?;
-        let latest = candidates
-            .iter()
-            .map(|(m, version)| (m.id, *version))
-            .collect::<HashMap<_, _>>();
-        let prompt_memories = candidates.into_iter().map(|(m, _)| m).collect::<Vec<_>>();
+        let prompt_memories = candidates;
 
         let (topics_by_id, source_runs_by_memory) =
             recall_memory_links(&state, project.as_deref(), &prompt_memories).await?;
@@ -826,36 +808,60 @@ impl McpTool for FindSimilarWorkTool {
                     &query_terms,
                     &query_phrases,
                     &hybrid_scores,
-                    latest[&memory.id],
                 )
             })
             .collect::<Vec<_>>();
-        promote_matched_latest_versions(&mut similar_prompt_memories, &latest);
         similar_prompt_memories.sort_by(|left, right| {
-            // Fixed half-point bands keep near-score tie breaks transitive.
-            let rank = |m: &SimilarPromptMemoryMatch| {
-                (
-                    (m.similarity_score * 2.0).round() as i64,
-                    m.prompt_memory.version_no,
-                    verification_rank(&m.prompt_memory.verification_status),
-                    m.prompt_memory.created_at,
-                    m.prompt_memory.id,
-                )
-            };
+            // Fixed half-point bands make near-equal semantic scores use activity,
+            // without arbitrary verification/environment bonuses or non-transitive ties.
+            let rank = |m: &SimilarPromptMemoryMatch| (
+                (m.similarity_score * 2.0).round() as i64,
+                m.prompt_memory.updated_at,
+                m.prompt_memory.id,
+            );
             rank(right).cmp(&rank(left))
         });
         let result_limit = normalize_result_limit(request.result_limit);
+        if let Some(best) = similar_prompt_memories.first().map(|m| m.similarity_score) {
+            let floor = 6.0_f32.max(best * 0.20);
+            similar_prompt_memories.retain(|m| m.similarity_score >= floor);
+        }
         similar_prompt_memories.truncate(result_limit);
         let matched_memory_ids = similar_prompt_memories
             .iter()
             .map(|item| item.prompt_memory.id)
             .collect::<HashSet<_>>();
-        let matched_topics = build_topic_knowledge_groups(
+        let mut matched_topics = build_topic_knowledge_groups(
             &prompt_memories,
             &topics_by_id,
             &source_runs_by_memory,
             Some(&matched_memory_ids),
         );
+
+        let scores: HashMap<_, _> = similar_prompt_memories
+            .iter()
+            .map(|m| (m.prompt_memory.id, m.similarity_score))
+            .collect();
+        let topic_score = |topic: &TopicKnowledgeGroup| {
+            topic
+                .memories
+                .iter()
+                .filter_map(|m| scores.get(&m.id))
+                .copied()
+                .fold(0.0_f32, f32::max)
+        };
+        for topic in &mut matched_topics {
+            topic.memories.sort_by(|a, b| {
+                scores[&b.id].total_cmp(&scores[&a.id])
+                    .then_with(|| b.updated_at.cmp(&a.updated_at))
+                    .then_with(|| b.id.cmp(&a.id))
+            });
+        }
+        matched_topics.sort_by(|a, b| {
+            topic_score(b).total_cmp(&topic_score(a))
+                .then_with(|| b.memories.first().map(|m| m.updated_at)
+                    .cmp(&a.memories.first().map(|m| m.updated_at)))
+        });
 
         let prompt_run_docs = prompt_runs
             .iter()
@@ -930,13 +936,12 @@ impl McpTool for GetTopicKnowledgeTool {
         tool_definition(
             "memory_get_topic_knowledge",
             "Get Topic Knowledge",
-            "Browse topics in one or all projects and inspect knowledge series, version history, conflicts, environment/verification qualifiers, and source prompt runs.",
+            "Browse topics and complete independent memory cards with source prompt runs, ordered by recent updates.",
             object_schema(
                 json!({
                     "project": { "type": ["string", "null"], "description": "传入项目名时查看该项目的话题，省略时跨全部项目浏览或按标识下钻。" },
                     "topic_key": { "type": "string" },
                     "topic_id": { "type": "string", "format": "uuid" },
-                    "knowledge_series_id": { "type": "string", "format": "uuid" },
                     "include_inactive": { "type": "boolean" },
                     "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
                 }),
@@ -968,9 +973,7 @@ impl McpTool for GetTopicKnowledgeTool {
         let request: GetTopicKnowledgeRequest = decode_arguments(arguments)?;
         let project = non_empty(request.project);
         let limit = request.limit.unwrap_or(50).clamp(1, 100);
-        let is_scoped_drilldown = request.topic_key.is_some()
-            || request.topic_id.is_some()
-            || request.knowledge_series_id.is_some();
+        let is_scoped_drilldown = request.topic_key.is_some() || request.topic_id.is_some();
         let include_inactive = request
             .include_inactive
             .unwrap_or(project.is_some() || is_scoped_drilldown);
@@ -984,7 +987,6 @@ impl McpTool for GetTopicKnowledgeTool {
                     .filter(|_| request.topic_id.is_none())
                     .map(normalize_topic_key),
                 topic_id: request.topic_id.map(|id| id.to_string()),
-                knowledge_series_id: request.knowledge_series_id.map(|id| id.to_string()),
                 scope_key: None,
                 project: project.clone(),
                 status: None,
@@ -1259,6 +1261,12 @@ fn build_prompt_run_detail(
     linked_prompt_memories: Vec<PromptMemoryRecallItem>,
     prompt_run_tags: Vec<PromptRunTag>,
 ) -> PromptRunDetail {
+    let prompt_memory = prompt_memory.map(|mut memory| {
+        if let Some(metadata) = memory.metadata.as_object_mut() {
+            metadata.remove("history");
+        }
+        memory
+    });
     let tool_calls = tool_calls(&prompt_run.metadata);
     let tool_call_saved_count = tool_calls.len();
     let tool_call_count = tool_call_count(&prompt_run.metadata);
@@ -1522,12 +1530,7 @@ fn memory_topic_key(
 ) -> String {
     catalog_topic(prompt_memory, topics_by_id)
         .map(|topic| topic.topic_key.clone())
-        .unwrap_or_else(|| {
-            crate::domain::fallback_topic_key(
-                prompt_memory.metadata["topic_key"].as_str(),
-                &prompt_memory.scope_key,
-            )
-        })
+        .unwrap_or_else(|| crate::domain::UNCLASSIFIED_TOPIC_KEY.to_owned())
 }
 
 fn memory_topic_title(
@@ -1537,16 +1540,13 @@ fn memory_topic_title(
 ) -> String {
     catalog_topic(prompt_memory, topics_by_id)
         .map(|topic| topic.title.clone())
-        .or_else(|| {
-            prompt_memory
-                .metadata
-                .get("topic_title")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_string)
+        .unwrap_or_else(|| {
+            if fallback_key == crate::domain::UNCLASSIFIED_TOPIC_KEY {
+                "待归类".to_owned()
+            } else {
+                fallback_key.to_owned()
+            }
         })
-        .unwrap_or_else(|| fallback_key.to_string())
 }
 
 fn prompt_memory_recall_item_enriched(
@@ -1566,18 +1566,13 @@ fn prompt_memory_recall_item_enriched(
         topic_id: prompt_memory.topic_id,
         topic_key: Some(topic_key),
         topic_title: Some(topic_title),
-        knowledge_series_id: prompt_memory.knowledge_series_id.or(Some(prompt_memory.id)),
-        version_no: prompt_memory.version_no.max(1),
-        previous_version_id: prompt_memory.previous_version_id,
-        relation_type: prompt_memory.relation_type.clone(),
-        related_memory_id: prompt_memory.related_memory_id,
-        environment: prompt_memory.environment.clone(),
-        fact_time: prompt_memory.fact_time,
-        verification_status: prompt_memory.verification_status.clone(),
+        revision_no: prompt_memory.revision_no,
         status: prompt_memory.status.clone(),
         scope_key: prompt_memory.scope_key.clone(),
         title: prompt_memory.title.clone(),
+        prompt: prompt_memory.prompt.clone(),
         prompt_summary: summarize_text(&prompt_memory.prompt, 420),
+        updated_at: prompt_memory.updated_at,
         rationale: prompt_memory.rationale.clone(),
         remark: prompt_memory.remark.clone(),
         source_run_ids,
@@ -1585,204 +1580,52 @@ fn prompt_memory_recall_item_enriched(
     }
 }
 
-/// 将知识点按「话题 → 知识点系列（含完整版本链） + 关联冲突」聚合。
-///
-/// 当 `matched_memory_ids` 非空时（如 `memory_find_similar_work`），会自动把命中知识点所属的
-/// 同系列历史版本以及指向它们的冲突记录一并拉出，确保调用方大模型看到完整演进上下文。
+/// Group complete independent cards by project and topic. Audit history is excluded.
 fn build_topic_knowledge_groups(
     all_memories: &[PromptMemory],
     topics_by_id: &HashMap<Uuid, MemoryTopic>,
     source_runs_by_memory: &HashMap<Uuid, Vec<Uuid>>,
     matched_memory_ids: Option<&HashSet<Uuid>>,
 ) -> Vec<TopicKnowledgeGroup> {
-    let mut by_project = HashMap::<Option<&str>, Vec<&PromptMemory>>::new();
+    let mut groups: HashMap<(Option<String>, String), TopicKnowledgeGroup> = HashMap::new();
     for memory in all_memories {
-        by_project
-            .entry(memory.project.as_deref())
-            .or_default()
-            .push(memory);
-    }
-    let mut topic_groups = by_project
-        .into_iter()
-        .flat_map(|(project, memories)| {
-            project_topic_groups(
-                project,
-                memories,
+        if matched_memory_ids.is_some_and(|ids| !ids.contains(&memory.id)) {
+            continue;
+        }
+        let key = memory_topic_key(memory, topics_by_id);
+        let topic = catalog_topic(memory, topics_by_id);
+        groups
+            .entry((memory.project.clone(), key.clone()))
+            .or_insert_with(|| TopicKnowledgeGroup {
+                project: memory.project.clone(),
+                topic_id: memory.topic_id,
+                topic_title: memory_topic_title(memory, topics_by_id, &key),
+                topic_key: key,
+                description: topic.and_then(|t| t.description.clone()),
+                memories: Vec::new(),
+            })
+            .memories
+            .push(prompt_memory_recall_item_enriched(
+                memory,
                 topics_by_id,
                 source_runs_by_memory,
-                matched_memory_ids,
-            )
-        })
-        .collect::<Vec<_>>();
-
-    topic_groups.sort_by(|left, right| {
-        let left_latest = left
-            .knowledge_series
-            .first()
-            .and_then(|s| s.versions.first())
-            .map(|item| item.created_at);
-        let right_latest = right
-            .knowledge_series
-            .first()
-            .and_then(|s| s.versions.first())
-            .map(|item| item.created_at);
-        right_latest
-            .cmp(&left_latest)
-            .then_with(|| left.topic_key.cmp(&right.topic_key))
-            .then_with(|| left.project.cmp(&right.project))
-    });
-
-    topic_groups
-}
-
-fn project_topic_groups(
-    project: Option<&str>,
-    all_memories: Vec<&PromptMemory>,
-    topics_by_id: &HashMap<Uuid, MemoryTopic>,
-    source_runs_by_memory: &HashMap<Uuid, Vec<Uuid>>,
-    matched_memory_ids: Option<&HashSet<Uuid>>,
-) -> Vec<TopicKnowledgeGroup> {
-    let included_memories: Vec<&PromptMemory> = match matched_memory_ids {
-        None => all_memories,
-        Some(matched) if matched.is_empty() => return Vec::new(),
-        Some(matched) => {
-            let mut included_series = HashSet::new();
-            let mut included_ids = HashSet::new();
-            for &memory in &all_memories {
-                if matched.contains(&memory.id) {
-                    included_ids.insert(memory.id);
-                    included_series.insert(memory.knowledge_series_id.unwrap_or(memory.id));
-                    if let Some(related_id) = memory.related_memory_id {
-                        included_ids.insert(related_id);
-                    }
-                }
-            }
-            for &memory in &all_memories {
-                let series_id = memory.knowledge_series_id.unwrap_or(memory.id);
-                if included_series.contains(&series_id)
-                    || included_ids.contains(&memory.id)
-                    || memory
-                        .related_memory_id
-                        .is_some_and(|related_id| included_ids.contains(&related_id))
-                {
-                    included_ids.insert(memory.id);
-                    included_series.insert(series_id);
-                }
-            }
-            all_memories
-                .into_iter()
-                .filter(|memory| {
-                    let series_id = memory.knowledge_series_id.unwrap_or(memory.id);
-                    included_ids.contains(&memory.id) || included_series.contains(&series_id)
-                })
-                .collect()
-        }
-    };
-
-    // 先建立 memory_id -> series_id 映射，方便把 conflict 挂载到目标系列下。
-    let series_by_memory_id = included_memories
-        .iter()
-        .map(|memory| (memory.id, memory.knowledge_series_id.unwrap_or(memory.id)))
-        .collect::<HashMap<_, _>>();
-
-    // conflict 挂到目标系列，其余按 (topic_key, series_id) 归组。
-    let mut conflicts_by_series: HashMap<Uuid, Vec<PromptMemoryRecallItem>> = HashMap::new();
-    let mut grouped: HashMap<String, Vec<&PromptMemory>> = HashMap::new();
-
-    for memory in &included_memories {
-        if memory.relation_type == "conflict" {
-            if let Some(target_series_id) = memory
-                .related_memory_id
-                .and_then(|target_id| series_by_memory_id.get(&target_id).copied())
-            {
-                conflicts_by_series
-                    .entry(target_series_id)
-                    .or_default()
-                    .push(prompt_memory_recall_item_enriched(
-                        memory,
-                        topics_by_id,
-                        source_runs_by_memory,
-                    ));
-                continue;
-            }
-        }
-        let topic_key = memory_topic_key(memory, topics_by_id);
-        grouped.entry(topic_key).or_default().push(memory);
+            ));
     }
-
-    grouped
-        .into_iter()
-        .map(|(topic_key, memories)| {
-            let topic_meta = memories
-                .iter()
-                .find_map(|memory| catalog_topic(memory, topics_by_id));
-            let topic_id = topic_meta
-                .map(|topic| topic.id)
-                .or_else(|| memories.iter().find_map(|memory| memory.topic_id));
-            let topic_title = topic_meta
-                .map(|topic| topic.title.clone())
-                .unwrap_or_else(|| {
-                    memories
-                        .first()
-                        .map(|memory| memory_topic_title(memory, topics_by_id, &topic_key))
-                        .unwrap_or_else(|| topic_key.clone())
-                });
-            let description = topic_meta.and_then(|topic| topic.description.clone());
-
-            let mut series_map: HashMap<Uuid, Vec<PromptMemoryRecallItem>> = HashMap::new();
-            for memory in memories {
-                let series_id = memory.knowledge_series_id.unwrap_or(memory.id);
-                series_map
-                    .entry(series_id)
-                    .or_default()
-                    .push(prompt_memory_recall_item_enriched(
-                        memory,
-                        topics_by_id,
-                        source_runs_by_memory,
-                    ));
-            }
-
-            let mut knowledge_series = series_map
-                .into_iter()
-                .map(|(knowledge_series_id, mut versions)| {
-                    versions.sort_by(|left, right| {
-                        right
-                            .version_no
-                            .cmp(&left.version_no)
-                            .then_with(|| right.created_at.cmp(&left.created_at))
-                    });
-                    let latest_version_no = versions
-                        .first()
-                        .map(|item| item.version_no)
-                        .unwrap_or(1);
-                    let mut related_conflicts = conflicts_by_series
-                        .remove(&knowledge_series_id)
-                        .unwrap_or_default();
-                    related_conflicts.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-                    KnowledgeSeriesView {
-                        knowledge_series_id,
-                        latest_version_no,
-                        versions,
-                        related_conflicts,
-                    }
-                })
-                .collect::<Vec<_>>();
-            knowledge_series.sort_by(|left, right| {
-                let left_latest = left.versions.first().map(|item| item.created_at);
-                let right_latest = right.versions.first().map(|item| item.created_at);
-                right_latest.cmp(&left_latest)
-            });
-
-            TopicKnowledgeGroup {
-                project: project.map(str::to_owned),
-                topic_id,
-                topic_key,
-                topic_title,
-                description,
-                knowledge_series,
-            }
-        })
-        .collect::<Vec<_>>()
+    let mut groups: Vec<_> = groups.into_values().collect();
+    for group in &mut groups {
+        group
+            .memories
+            .sort_by_key(|m| std::cmp::Reverse((m.updated_at, m.id)));
+    }
+    groups.sort_by(|a, b| {
+        b.memories
+            .first()
+            .map(|m| m.updated_at)
+            .cmp(&a.memories.first().map(|m| m.updated_at))
+            .then_with(|| a.project.cmp(&b.project))
+            .then_with(|| a.topic_key.cmp(&b.topic_key))
+    });
+    groups
 }
 
 fn summarize_text(text: &str, max_chars: usize) -> String {
@@ -2924,32 +2767,6 @@ fn score_similar_work(
     })
 }
 
-// Only independently matched versions compete. An older, very literal match can
-// lift its matched series head, without admitting an unrelated head into recall.
-fn promote_matched_latest_versions(
-    matches: &mut [SimilarPromptMemoryMatch],
-    latest: &HashMap<Uuid, u32>,
-) {
-    let mut historical = HashMap::new();
-    for item in matches.iter() {
-        let m = &item.prompt_memory;
-        let series = (m.project.clone(), m.knowledge_series_id.unwrap_or(m.id));
-        if m.version_no < latest[&m.id] {
-            let best = historical.entry(series).or_insert(0.0_f32);
-            *best = best.max(item.similarity_score);
-        }
-    }
-    for item in matches {
-        let m = &item.prompt_memory;
-        let series = (m.project.clone(), m.knowledge_series_id.unwrap_or(m.id));
-        if m.version_no == latest[&m.id] {
-            if let Some(previous) = historical.get(&series) {
-                item.similarity_score = item.similarity_score.max(previous + 1.0);
-            }
-        }
-    }
-}
-
 fn score_similar_prompt_memory(
     prompt_memory: &PromptMemory,
     topics_by_id: &HashMap<Uuid, MemoryTopic>,
@@ -2958,7 +2775,6 @@ fn score_similar_prompt_memory(
     query_terms: &[String],
     query_phrases: &[String],
     hybrid_scores: &HybridSearchScores,
-    latest_version: u32,
 ) -> Option<SimilarPromptMemoryMatch> {
     let topic_key = memory_topic_key(prompt_memory, topics_by_id);
     let topic_title = memory_topic_title(prompt_memory, topics_by_id, &topic_key);
@@ -2969,12 +2785,11 @@ fn score_similar_prompt_memory(
             prompt_memory.scope_key.as_str(),
             prompt_memory.title.as_str(),
             prompt_memory.prompt.as_str(),
-            prompt_memory.environment.as_deref().unwrap_or_default(),
             prompt_memory.rationale.as_deref().unwrap_or_default(),
             prompt_memory.remark.as_deref().unwrap_or_default(),
         ]
         .join(" "),
-        1_100,
+        500_000,
     );
     let normalized_query = query.trim().to_lowercase();
     let mut score = 0.0_f32;
@@ -3040,20 +2855,6 @@ fn score_similar_prompt_memory(
         return None;
     }
 
-    if latest_version > 1 && prompt_memory.version_no == latest_version {
-        score += 8.0;
-        match_reasons.push(format!("命中知识系列最新版本 v{latest_version}"));
-    } else if prompt_memory.version_no < latest_version {
-        score *= 0.9;
-        match_reasons.push(format!("同系列已有 v{latest_version}，此历史版本降低排序"));
-    }
-    score += f32::from(verification_rank(&prompt_memory.verification_status)) * 2.0;
-    match prompt_memory.verification_status.as_str() {
-        "verified_production" => match_reasons.push("已通过线上验证".to_string()),
-        "verified_local" => match_reasons.push("已通过本地验证".to_string()),
-        _ => {}
-    }
-
     let hybrid_scores = hybrid_score_explanation(hybrid_scores);
     let explanation = build_match_explanation(
         "长期记忆命中原因",
@@ -3079,7 +2880,7 @@ fn score_similar_prompt_memory(
 
 fn build_recall_explanation(query_terms: &[String], query_phrases: &[String]) -> RecallExplanation {
     RecallExplanation {
-        strategy: "按话题与知识点系列召回相关版本、限定条件（环境/时间/验证状态）、关联冲突及来源 runs，再结合 prompt_runs 历史证据；具体适用性交由调用方大模型判断。"
+        strategy: "按话题召回相关完整记忆卡片与来源 runs；按语义相关度和更新时间排序，过滤低相关尾部结果，话题按最佳记忆相关度排序。"
             .to_string(),
         query_terms: query_terms.iter().take(12).cloned().collect(),
         query_phrases: query_phrases.iter().take(8).cloned().collect(),
@@ -3089,8 +2890,7 @@ fn build_recall_explanation(query_terms: &[String], query_phrases: &[String]) ->
             "hybrid_scores.bm25_*：关键词召回分和排名".to_string(),
             "hybrid_scores.vector_*：本地轻量词向量语义分和排名".to_string(),
             "hybrid_scores.rrf_score：BM25 与向量排名的 Reciprocal Rank Fusion 融合分".to_string(),
-            "知识系列：仅对相关记忆加权，同系列均命中时优先最新激活版本".to_string(),
-            "验证状态：线上已验证、本地已验证、已部署待验证、本地已实现、计划或未知，依次排序".to_string(),
+            "完整卡片：按正文相关度排序，updated_at 保证长期更新的旧卡片仍可进入候选池".to_string(),
             "match_reasons：人工可读的主要加分或降权原因".to_string(),
         ],
     }
@@ -3733,16 +3533,15 @@ mod tests {
     use serde_json::json;
     use uuid::Uuid;
 
-    use crate::domain::{MemoryTopic, PromptMemory, PromptRun, PromptRunTag};
+    use crate::domain::{PromptMemory, PromptRun, PromptRunTag};
 
     use super::{
-        build_prompt_run_detail, build_topic_knowledge_groups, classify_run_kind,
-        compact_search_text, group_tags_by_prompt_run, hybrid_search_scores,
-        normalize_context_limit, prompt_run_hybrid_text, prompt_run_page_cursor,
-        score_similar_prompt_memory, score_similar_work, search_phrases, search_terms,
-        summarize_project_focus, summarize_run_kinds, summarize_text, tool_call_count,
-        top_project_tags, HybridSearchScores, PromptMemoryContext, PromptMemoryRecallItem,
-        PromptRunPageCursor,
+        build_prompt_run_detail, classify_run_kind, compact_search_text, group_tags_by_prompt_run,
+        hybrid_search_scores, normalize_context_limit, prompt_run_hybrid_text,
+        prompt_run_page_cursor, score_similar_prompt_memory, score_similar_work, search_phrases,
+        search_terms, summarize_project_focus, summarize_run_kinds, summarize_text,
+        tool_call_count, top_project_tags, HybridSearchScores, PromptMemoryContext,
+        PromptMemoryRecallItem, PromptRunPageCursor,
     };
 
     #[test]
@@ -4087,22 +3886,17 @@ mod tests {
                 topic_id: None,
                 topic_key: Some("memory".to_string()),
                 topic_title: Some("记忆召回".to_string()),
-                knowledge_series_id: None,
-                version_no: 1,
-                previous_version_id: None,
-                relation_type: "initial".to_string(),
-                related_memory_id: None,
-                environment: Some("general".to_string()),
-                fact_time: None,
-                verification_status: "unknown".to_string(),
+                revision_no: 1,
                 status: "active".to_string(),
                 scope_key: "project/shrimp-memory-rs/memory/recall".to_string(),
                 title: "召回层优先使用归纳记忆".to_string(),
+                prompt: "完整记忆".into(),
                 prompt_summary: "召回时先看 prompt_memories，再看原始 runs。".to_string(),
                 rationale: None,
                 remark: None,
                 source_run_ids: Vec::new(),
                 created_at: Utc::now(),
+                updated_at: Utc::now(),
             }],
             &[],
         );
@@ -4219,7 +4013,6 @@ mod tests {
             &query_terms,
             &query_phrases,
             &HybridSearchScores::default(),
-            1,
         )
         .expect("prompt memory should match query");
 
@@ -4417,87 +4210,6 @@ mod tests {
         assert_eq!(decoded.before_id, cursor.before_id);
     }
 
-    #[test]
-    fn topic_knowledge_groups_pull_sibling_versions_conflicts_and_sources() {
-        let now = Utc::now();
-        let topic_id = Uuid::new_v4();
-        let topic = MemoryTopic {
-            id: topic_id,
-            project: "shrimp-memory-rs".to_string(),
-            topic_key: "memory-extraction-policy".to_string(),
-            title: "Memory 提取策略".to_string(),
-            description: Some("提取频率与治理规则".to_string()),
-            status: "active".to_string(),
-            metadata: json!({}),
-            created_at: now,
-        };
-        let mut v1 = build_prompt_memory(
-            "project/shrimp-memory-rs/memory-extraction-policy/interval",
-            "提取频率为 30 分钟",
-            "线上当前提取间隔为 30 分钟。",
-        );
-        v1.topic_id = Some(topic_id);
-        v1.knowledge_series_id = Some(v1.id);
-        v1.version_no = 1;
-        v1.environment = Some("production".to_string());
-        v1.verification_status = "verified_production".to_string();
-
-        let mut v2 = build_prompt_memory(
-            "project/shrimp-memory-rs/memory-extraction-policy/interval",
-            "提取频率改为 10 分钟",
-            "代码层面已调整为 10 分钟，本地测试通过。",
-        );
-        v2.topic_id = Some(topic_id);
-        v2.knowledge_series_id = Some(v1.id);
-        v2.version_no = 2;
-        v2.previous_version_id = Some(v1.id);
-        v2.relation_type = "version_update".to_string();
-        v2.related_memory_id = Some(v1.id);
-        v2.environment = Some("local".to_string());
-        v2.verification_status = "verified_local".to_string();
-        v2.created_at = now + chrono::Duration::minutes(5);
-
-        let mut conflict = build_prompt_memory(
-            "project/shrimp-memory-rs/memory-extraction-policy/conflict",
-            "线上仍疑似 30 分钟",
-            "未确认容器是否重建。",
-        );
-        conflict.topic_id = Some(topic_id);
-        conflict.relation_type = "conflict".to_string();
-        conflict.related_memory_id = Some(v2.id);
-        conflict.created_at = now + chrono::Duration::minutes(10);
-
-        let run_id = Uuid::new_v4();
-        let mut topics_by_id = HashMap::new();
-        topics_by_id.insert(topic_id, topic);
-        let mut source_runs_by_memory = HashMap::new();
-        source_runs_by_memory.insert(v2.id, vec![run_id]);
-
-        // Only v2 matched the query, yet v1 (sibling version) and conflict MUST be pulled in!
-        let mut matched = HashSet::new();
-        matched.insert(v2.id);
-        let groups = build_topic_knowledge_groups(
-            &[v1.clone(), v2.clone(), conflict.clone()],
-            &topics_by_id,
-            &source_runs_by_memory,
-            Some(&matched),
-        );
-
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].topic_key, "memory-extraction-policy");
-        assert_eq!(groups[0].topic_title, "Memory 提取策略");
-        assert_eq!(groups[0].knowledge_series.len(), 1);
-        let series = &groups[0].knowledge_series[0];
-        assert_eq!(series.knowledge_series_id, v1.id);
-        assert_eq!(series.latest_version_no, 2);
-        assert_eq!(series.versions.len(), 2);
-        assert_eq!(series.versions[0].id, v2.id);
-        assert_eq!(series.versions[0].source_run_ids, vec![run_id]);
-        assert_eq!(series.versions[1].id, v1.id);
-        assert_eq!(series.related_conflicts.len(), 1);
-        assert_eq!(series.related_conflicts[0].id, conflict.id);
-    }
-
     fn build_prompt_run(request_text: &str, response_summary: Option<&str>) -> PromptRun {
         PromptRun {
             id: Uuid::new_v4(),
@@ -4522,11 +4234,7 @@ mod tests {
         PromptMemory {
             id,
             topic_id: None,
-            knowledge_series_id: Some(id),
-            version_no: 1,
-            previous_version_id: None,
-            relation_type: "initial".to_string(),
-            related_memory_id: None,
+            revision_no: 1,
             environment: Some("general".to_string()),
             fact_time: Some(Utc::now()),
             verification_status: "unknown".to_string(),
@@ -4541,6 +4249,7 @@ mod tests {
             superseded_by: None,
             metadata: json!({}),
             created_at: Utc::now(),
+            updated_at: Utc::now(),
         }
     }
 

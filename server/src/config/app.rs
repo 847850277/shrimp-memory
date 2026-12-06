@@ -2,8 +2,8 @@ use anyhow::Result;
 
 use super::{
     digest::{
-        PromptMemoryExtractJobConfig, PromptMemoryLifecycleJobConfig, PromptRunDigestConfig,
-        PromptRunDigestJobConfig,
+        PromptMemoryExtractJobConfig, PromptMemoryLifecycleJobConfig, PromptMemoryTopicJobConfig,
+        PromptRunDigestConfig, PromptRunDigestJobConfig,
     },
     dotenv::DotenvConfig,
     prompt_run_logging::PromptRunLogMode,
@@ -20,6 +20,7 @@ pub struct AppConfig {
     pub app_name: String,
     /// 非空时保护 HTTP 写接口和通过 MCP 提交的人工治理操作。
     pub admin_token: Option<String>,
+    pub mcp_read_only: bool,
     /// HTTP 服务监听地址。
     pub server_addr: String,
     /// 时间线存储后端配置。
@@ -34,6 +35,7 @@ pub struct AppConfig {
     pub prompt_memory_extract_jobs: PromptMemoryExtractJobConfig,
     /// prompt_memory 生命周期治理任务配置。
     pub prompt_memory_lifecycle_jobs: PromptMemoryLifecycleJobConfig,
+    pub prompt_memory_topic_jobs: PromptMemoryTopicJobConfig,
 }
 
 impl AppConfig {
@@ -56,7 +58,15 @@ impl AppConfig {
             .into()
         });
 
+        let read_only = std::env::var("MCP_READ_ONLY")
+            .ok()
+            .or_else(|| source.read_optional("MCP_READ_ONLY"))
+            .unwrap_or_else(|| "false".into());
+        let mcp_read_only = read_only
+            .parse::<bool>()
+            .map_err(|_| anyhow::anyhow!("MCP_READ_ONLY must be true or false"))?;
         Ok(Self {
+            mcp_read_only,
             app_name: source
                 .read_optional("APP_NAME")
                 .unwrap_or_else(|| "Shrimp Memory".to_string()),
@@ -70,6 +80,7 @@ impl AppConfig {
             prompt_run_digest,
             prompt_run_digest_jobs,
             prompt_memory_extract_jobs: PromptMemoryExtractJobConfig::from_dotenv(&source)?,
+            prompt_memory_topic_jobs: PromptMemoryTopicJobConfig::from_dotenv(&source)?,
             prompt_memory_lifecycle_jobs: PromptMemoryLifecycleJobConfig::from_dotenv(&source)?,
         })
     }

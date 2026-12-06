@@ -1,6 +1,7 @@
 mod console;
 mod governance;
 mod schema;
+mod topic_refine;
 use crate::domain::governance::{CurateMemory, MergeTopics, TopicMergeResult};
 use std::{collections::HashSet, future::Future, time::Duration};
 
@@ -235,44 +236,17 @@ impl MysqlStore {
         .await
         .context("failed to ensure prompt_memories.topic_id column")?;
         schema.ensure_column_exists(
-            "prompt_memories",
-            "knowledge_series_id",
-            "ALTER TABLE prompt_memories ADD COLUMN knowledge_series_id VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '知识点系列标识，同系列版本共用' AFTER topic_id",
-        )
-        .await
-        .context("failed to ensure prompt_memories.knowledge_series_id column")?;
+            "prompt_memories", "revision_no",
+            "ALTER TABLE prompt_memories ADD COLUMN revision_no INT UNSIGNED NOT NULL DEFAULT 1",
+        ).await?;
         schema.ensure_column_exists(
-            "prompt_memories",
-            "version_no",
-            "ALTER TABLE prompt_memories ADD COLUMN version_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '版本号，从 1 递增' AFTER knowledge_series_id",
-        )
-        .await
-        .context("failed to ensure prompt_memories.version_no column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "previous_version_id",
-            "ALTER TABLE prompt_memories ADD COLUMN previous_version_id VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '前一版本知识点主键' AFTER version_no",
-        )
-        .await
-        .context("failed to ensure prompt_memories.previous_version_id column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "relation_type",
-            "ALTER TABLE prompt_memories ADD COLUMN relation_type VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'initial' COMMENT '关系类型：initial/version_update/parallel/conflict' AFTER previous_version_id",
-        )
-        .await
-        .context("failed to ensure prompt_memories.relation_type column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "related_memory_id",
-            "ALTER TABLE prompt_memories ADD COLUMN related_memory_id VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '关联或冲突知识点主键' AFTER relation_type",
-        )
-        .await
-        .context("failed to ensure prompt_memories.related_memory_id column")?;
+            "prompt_memories", "updated_at",
+            "ALTER TABLE prompt_memories ADD COLUMN updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)",
+        ).await?;
         schema.ensure_column_exists(
             "prompt_memories",
             "environment",
-            "ALTER TABLE prompt_memories ADD COLUMN environment VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '适用环境：local/staging/production/ci/general/unknown' AFTER related_memory_id",
+            "ALTER TABLE prompt_memories ADD COLUMN environment VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '适用环境：local/staging/production/ci/general/unknown' AFTER topic_id",
         )
         .await
         .context("failed to ensure prompt_memories.environment column")?;
@@ -320,25 +294,18 @@ impl MysqlStore {
         .context("failed to ensure prompt_memories.superseded_by column")?;
         schema.ensure_index_exists(
             "prompt_memories",
-            "idx_prompt_memories_project_status_created_at",
-            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_project_status_created_at (project, status, created_at)",
+            "idx_prompt_memories_project_status_updated_at",
+            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_project_status_updated_at (project, status, updated_at)",
         )
         .await
         .context("failed to ensure prompt_memories project status index")?;
         schema.ensure_index_exists(
             "prompt_memories",
-            "idx_prompt_memories_project_topic_created",
-            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_project_topic_created (project, topic_id, created_at)",
+            "idx_prompt_memories_project_topic_updated",
+            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_project_topic_updated (project, topic_id, updated_at)",
         )
         .await
         .context("failed to ensure prompt_memories project topic index")?;
-        schema.ensure_index_exists(
-            "prompt_memories",
-            "idx_prompt_memories_series_version",
-            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_series_version (knowledge_series_id, version_no)",
-        )
-        .await
-        .context("failed to ensure prompt_memories series version index")?;
         if !existing.contains("prompt_memory_sources") {
             PromptMemorySourceMapper::bootstrap(db)
                 .await
@@ -637,9 +604,40 @@ impl TimelineWriteStore for MysqlStore {
         Ok(topics)
     }
 
-    async fn find_memory_topics_for_extraction(&self, project: &str) -> Result<Vec<MemoryTopic>> {
-        self.fetch(MemoryTopicReadQuery::for_project_extraction(project))
+    async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>> {
+        self.fetch(MemoryTopicReadQuery::for_project_catalog(project))
             .await
+    }
+
+    async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>> {
+        topic_refine::projects(&self.rb).await
+    }
+    async fn find_unclassified_prompt_memories(
+        &self,
+        project: &str,
+        limit: u64,
+    ) -> Result<Vec<PromptMemory>> {
+        PromptMemoryMapper::unclassified(&self.rb, project, limit.clamp(1, 100))
+            .await?
+            .into_iter()
+            .map(|row| row.into_domain())
+            .collect()
+    }
+    async fn find_memory_topic_counts(
+        &self,
+        project: &str,
+    ) -> Result<std::collections::HashMap<Uuid, u64>> {
+        topic_refine::counts(&self.rb, project).await
+    }
+    async fn bind_prompt_memory_topics(
+        &self,
+        project: &str,
+        assignments: &[super::PromptMemoryTopicAssignment],
+    ) -> Result<Vec<(Uuid, Uuid)>> {
+        let tx = self.transaction().await?;
+        let result = topic_refine::bind(&tx, project, assignments).await?;
+        tx.commit().await?;
+        Ok(result)
     }
 
     async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>> {
@@ -659,6 +657,31 @@ impl TimelineWriteStore for MysqlStore {
     }
 
     /// 更新提示记忆生命周期状态。
+    async fn update_prompt_memory_in_place(
+        &self,
+        expected: &PromptMemory,
+        candidate: Option<&crate::domain::PromptMemoryCandidate>,
+        run_ids: &[Uuid],
+        tag_ids: &[Uuid],
+    ) -> Result<PromptMemory> {
+        let tx = self.transaction().await?;
+        let current = PromptMemoryMapper::lock_card(&tx, &expected.id.to_string())
+            .await?
+            .pop()
+            .context("target memory missing")?
+            .into_domain()?;
+        anyhow::ensure!(
+            current.revision_no == expected.revision_no && current.project == expected.project,
+            "revision conflict or project changed"
+        );
+        // Classification never invalidates content CAS and must survive the replacement.
+        let next = current.next_revision(candidate)?;
+        governance::update_card(&tx, expected, &next, run_ids, tag_ids, candidate.is_some())
+            .await?;
+        tx.commit().await?;
+        Ok(next)
+    }
+
     async fn update_prompt_memory_lifecycle(
         &self,
         prompt_memory_id: Uuid,
@@ -1101,7 +1124,7 @@ impl TimelineWriteStore for MysqlStore {
             .collect()
     }
 
-    /// 按项目读取 active prompt_memories，供自动归纳 worker 做去重、版本与冲突判断。
+    /// 按项目读取 active prompt_memories，供自动归纳 worker 做去重与完整卡片原地更新判断。
     async fn find_active_prompt_memories_by_project(
         &self,
         project: &str,
@@ -1113,12 +1136,11 @@ impl TimelineWriteStore for MysqlStore {
                 topic_key: None,
                 id: None,
                 topic_id: None,
-                knowledge_series_id: None,
                 scope_key: None,
                 project: Some(project.to_string()),
                 status: Some("active".to_string()),
                 include_inactive: false,
-                limit: limit.clamp(1, 300),
+                limit: limit.max(1),
             },
         )
         .await
@@ -1228,12 +1250,16 @@ async fn read_prompt_memories(
         for row in page {
             let in_catalog = row.catalog_key.is_some();
             let memory = row.into_domain()?;
-            if in_catalog
-                || crate::domain::fallback_topic_key(
-                    memory.metadata["topic_key"].as_str(),
-                    &memory.scope_key,
-                ) == key
-            {
+            let selected = if key == crate::domain::UNCLASSIFIED_TOPIC_KEY {
+                memory.topic_id.is_none()
+            } else {
+                in_catalog
+                    || crate::domain::fallback_topic_key(
+                        memory.metadata["topic_key"].as_str(),
+                        &memory.scope_key,
+                    ) == key
+            };
+            if selected {
                 matches.push(memory);
                 if matches.len() as u64 == query.limit {
                     return Ok(matches);
@@ -1256,12 +1282,7 @@ impl TimelineReadStore for MysqlStore {
                 let rows = PromptMemoryMapper::recall_candidates(&self.rb, &query)
                     .await?
                     .into_iter()
-                    .map(|row| {
-                        let latest = row
-                            .latest_version_no
-                            .context("missing series head in recall projection")?;
-                        Ok((row.into_domain()?, latest))
-                    })
+                    .map(|row| row.into_domain())
                     .collect::<Result<Vec<_>>>()?;
                 Ok(TimelineReadResult::RecallMemories(rows))
             }
@@ -1385,7 +1406,10 @@ mod tests {
         }
 
         fn exec(&self, sql: &str, args: Vec<Value>) -> DbFuture<'_, ExecResult> {
-            self.statements.lock().unwrap().push((sql.to_string(), args));
+            self.statements
+                .lock()
+                .unwrap()
+                .push((sql.to_string(), args));
             Box::pin(async {
                 self.insert_result.clone().map(|rows_affected| ExecResult {
                     rows_affected,
@@ -1457,9 +1481,12 @@ mod tests {
         let statements = db.statements.lock().unwrap();
         let runs = &statements[0].0;
         let sources = &statements[1].0;
-        assert!(runs
-            .contains("KEY idx_prompt_runs_prompt_memory_created_at (prompt_memory_id, created_at)"));
-        assert!(sources.contains("UNIQUE KEY uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id)"));
+        assert!(runs.contains(
+            "KEY idx_prompt_runs_prompt_memory_created_at (prompt_memory_id, created_at)"
+        ));
+        assert!(sources.contains(
+            "UNIQUE KEY uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id)"
+        ));
         assert!(sources.contains("KEY idx_prompt_memory_sources_run (prompt_run_id)"));
     }
 
@@ -1663,7 +1690,9 @@ mod tests {
     async fn prompt_run_duplicate_without_matching_id_remains_an_error() {
         let message = "1062 (23000): Duplicate entry 'value' for key 'another_unique_key'";
         let executor = RecordingExecutor::new(Err(message.into()), None);
-        let error = insert_prompt_run(&executor, &prompt_run()).await.unwrap_err();
+        let error = insert_prompt_run(&executor, &prompt_run())
+            .await
+            .unwrap_err();
         assert!(error.to_string().contains("no existing row with that id"));
         assert!(format!("{error:#}").contains(message));
         assert_eq!(executor.statements.lock().unwrap().len(), 2);

@@ -2,8 +2,8 @@ mod extraction_sweep;
 mod governance;
 mod llm_client;
 mod prompt_memory_extraction;
+mod prompt_memory_topic_refine;
 mod prompt_run_tagging;
-mod topic_identity;
 mod worker_timeout;
 
 use std::{
@@ -32,9 +32,9 @@ use crate::{
     },
     domain::{
         deterministic_memory_topic_id, deterministic_prompt_memory_source_id,
-        normalize_environment, normalize_relation_type, normalize_source_relation_role,
-        normalize_verification_status, MemoryTopic, PromptMemory, PromptMemoryCandidate,
-        PromptMemoryExtractJob, PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
+        normalize_source_relation_role,
+        MemoryTopic, PromptMemory, PromptMemoryCandidate, PromptMemoryExtractJob,
+        PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
     },
     logging::service as service_log,
     storage::{PromptRunInsertOutcome, PromptRunPoolRef, TimelineWriteStore},
@@ -42,13 +42,10 @@ use crate::{
 
 use prompt_memory_extraction::PromptMemoryPoolExtractor;
 pub(crate) use prompt_memory_extraction::{
-    evaluate_prompt_memory_lifecycle, PromptMemoryLifecycleDecision, PromptMemoryMergeCandidate,
-    PromptMemoryPoolExtraction,
+    evaluate_prompt_memory_lifecycle, PromptMemoryLifecycleDecision, PromptMemoryPoolExtraction,
 };
 #[cfg(test)]
-use prompt_memory_extraction::{
-    PromptMemoryConflictCandidate, PromptMemoryParallelCandidate, PromptMemoryVersionCandidate,
-};
+use prompt_memory_extraction::{PromptMemoryMergeCandidate, PromptMemoryUpdateCandidate};
 pub(crate) use prompt_run_tagging::{
     build_prompt_run_digest_generator, deterministic_prompt_run_tag_id, normalize_tag_source,
     normalize_tag_status, normalize_tag_token, PromptRunDigestGenerator,
@@ -56,7 +53,7 @@ pub(crate) use prompt_run_tagging::{
 #[cfg(test)]
 use prompt_run_tagging::{PromptRunDigest, PromptRunDigestTag};
 
-const PROMPT_MEMORY_EXTRACT_PROMPT_VERSION: &str = "prompt_memory_extract_v4";
+const PROMPT_MEMORY_EXTRACT_PROMPT_VERSION: &str = "prompt_memory_extract_v5_decoupled";
 const PROMPT_MEMORY_EXTRACT_JOB_LEASE_SECONDS: i64 = 900;
 const FULL_SWEEP_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
@@ -234,80 +231,6 @@ impl MemoryService {
             "prompt memory source binding completed"
         );
         Ok(binding_result)
-    }
-
-    async fn bind_prompt_memory_merge_sources(
-        &self,
-        project: &str,
-        merge: PromptMemoryMergeCandidate,
-    ) -> Result<PromptMemorySourceBindingResult> {
-        self.bind_sources_to_prompt_memory(
-            merge.prompt_memory_id,
-            Some(project),
-            "confirmation",
-            merge.source_prompt_run_ids,
-            merge.source_prompt_run_tag_ids,
-        )
-        .await
-    }
-
-    async fn ensure_topic_for_candidate(
-        &self,
-        project: &str,
-        candidate: &PromptMemoryCandidate,
-        inherited_topic_id: Option<Uuid>,
-    ) -> Result<Uuid> {
-        ensure!(
-            candidate.project.as_deref().map(str::trim) == Some(project.trim()),
-            "candidate project does not match extraction project"
-        );
-        if let Some(topic_id) = inherited_topic_id {
-            let topics = self.extraction_topics_by_id(project).await?;
-            return topic_identity::canonical_topic(project, topic_id, &topics)
-                .map(|topic| topic.id)
-                .context("inherited topic is missing or has an invalid merge redirect");
-        }
-        let topic_key = candidate.normalized_topic_key();
-        let topic_title = candidate
-            .topic_title
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(topic_key.as_str())
-            .to_string();
-        let topic_id = deterministic_memory_topic_id(project, &topic_key);
-        let topic = MemoryTopic {
-            id: topic_id,
-            project: project.to_string(),
-            topic_key: topic_key.clone(),
-            title: topic_title,
-            description: candidate.topic_description.clone(),
-            status: "active".to_string(),
-            metadata: json!({"source": "prompt_memory_extract_worker"}),
-            created_at: candidate.created_at,
-        };
-        self.timeline_store.upsert_memory_topic(&topic).await?;
-        // A concurrent insert or an imported topic may own this key with another UUID.
-        // Read back the winning row and follow any merge completed during the upsert.
-        let topics = self.extraction_topics_by_id(project).await?;
-        let saved = topic_identity::topic_for_key(project, &topic_key, &topics)
-            .and_then(|topic| topic_identity::canonical_topic(project, topic.id, &topics))
-            .context("upserted topic is missing or has an invalid merge redirect")?;
-        ensure!(
-            topic_key != "general" || saved.topic_key == "general",
-            "general cannot inherit an explicit merged topic"
-        );
-        Ok(saved.id)
-    }
-
-    async fn extraction_topics_by_id(&self, project: &str) -> Result<HashMap<Uuid, MemoryTopic>> {
-        Ok(self
-            .timeline_store
-            .find_memory_topics_for_extraction(project)
-            .await?
-            .into_iter()
-            .map(|topic| (topic.id, topic))
-            .collect())
     }
 
     pub async fn save_prompt_run(&self, mut prompt_run: PromptRun) -> Result<PromptRun> {
@@ -917,7 +840,7 @@ impl MemoryService {
                         self.timeline_store.upsert_prompt_memory_extract_job(&job),
                     )
                     .await?;
-                    if let Some(claimed) = with_worker_timeout(
+                if let Some(claimed) = with_worker_timeout(
                         DB_OPERATION_TIMEOUT,
                         &format!("prompt_memory_extract claim_prompt_memory_extract_job worker={worker_id} project={project} job={}", job.id),
                         self.timeline_store.claim_prompt_memory_extract_job(
@@ -968,13 +891,12 @@ impl MemoryService {
             .timeline_store
             .find_active_prompt_run_tags_for_runs(&job.pool_run_ids, 20)
             .await?;
-        let existing_topics = self
-            .timeline_store
-            .find_memory_topics_for_extraction(project)
-            .await?;
         let existing_prompt_memories = self
             .timeline_store
-            .find_active_prompt_memories_by_project(project, 300)
+            .find_active_prompt_memories_by_project(
+                project,
+                crate::storage::query::UNBOUNDED_SQL_LIMIT,
+            )
             .await?;
         info!(
             worker_id,
@@ -983,7 +905,6 @@ impl MemoryService {
             pool_fingerprint = %job.pool_fingerprint,
             prompt_run_count = prompt_runs.len(),
             prompt_run_tag_count = prompt_run_tags.len(),
-            existing_topic_count = existing_topics.len(),
             existing_prompt_memory_count = existing_prompt_memories.len(),
             "prompt memory extract candidate pool loaded"
         );
@@ -993,7 +914,6 @@ impl MemoryService {
                 config,
                 prompt_runs,
                 &prompt_run_tags,
-                &existing_topics,
                 &existing_prompt_memories,
             )
             .await?
@@ -1021,291 +941,95 @@ impl MemoryService {
         worker_id: &str,
         project: &str,
         job: &PromptMemoryExtractJob,
-        existing_prompt_memories: &[PromptMemory],
+        _existing_prompt_memories: &[PromptMemory],
         extraction: PromptMemoryPoolExtraction,
     ) -> Result<ExtractPoolOutcome> {
-        let consumed = match &extraction {
-            PromptMemoryPoolExtraction::Create(c) => c.source_prompt_run_ids.clone(),
-            PromptMemoryPoolExtraction::CreateVersion(v) => {
-                v.candidate.source_prompt_run_ids.clone()
-            }
-            PromptMemoryPoolExtraction::CreateParallel(p) => {
-                p.candidate.source_prompt_run_ids.clone()
-            }
-            PromptMemoryPoolExtraction::CreateConflict(c) => {
-                c.candidate.source_prompt_run_ids.clone()
-            }
-            PromptMemoryPoolExtraction::MergeIntoExisting(m) => m.source_prompt_run_ids.clone(),
-            PromptMemoryPoolExtraction::Skip(_) => Vec::new(),
-        };
-        let target_id = match &extraction {
-            PromptMemoryPoolExtraction::CreateVersion(v) => Some(v.target_prompt_memory_id),
-            PromptMemoryPoolExtraction::CreateConflict(c) => Some(c.target_prompt_memory_id),
-            PromptMemoryPoolExtraction::CreateParallel(p) => p.related_prompt_memory_id,
-            _ => None,
-        };
-        // Re-read after the LLM call: the target may have been moved or merged meanwhile.
-        let current_target = if let Some(id) = target_id {
-            self.timeline_store.get_prompt_memory(id).await?
-        } else {
-            None
-        };
-        let topics = if current_target.is_some() {
-            self.extraction_topics_by_id(project).await?
-        } else {
-            HashMap::new()
-        };
-        let extraction = prompt_memory_extraction::enforce_topic_boundary(
-            extraction,
-            current_target.as_slice(),
-            &topics,
-        );
-        match extraction {
-            PromptMemoryPoolExtraction::MergeIntoExisting(merge) => {
-                let binding = self
-                    .bind_prompt_memory_merge_sources(project, merge.clone())
-                    .await?;
-                self.timeline_store
-                    .mark_prompt_memory_extract_job_succeeded(
-                        job.id,
-                        "merge",
-                        Some(merge.prompt_memory_id),
-                    )
-                    .await?;
-                info!(
-                    worker_id,
-                    project,
-                    prompt_memory_extract_job_id = %job.id,
-                    pool_fingerprint = %job.pool_fingerprint,
-                    prompt_memory_id = %merge.prompt_memory_id,
-                    merge_reason = merge.reason.as_deref(),
-                    merge_confidence = merge.confidence,
-                    source_prompt_run_count = binding.source_prompt_run_count,
-                    source_prompt_run_tag_count = binding.source_prompt_run_tag_count,
-                    "prompt memory extract sweep merged confirmation into existing knowledge point"
-                );
-            }
+        let (candidate, target, expected_revision, updating, reason, confidence) = match extraction
+        {
             PromptMemoryPoolExtraction::Skip(skip) => {
-                let skip_reason = skip
-                    .reason
-                    .as_deref()
-                    .unwrap_or("LLM judged this candidate pool has no long-term reusable memory");
                 self.timeline_store
                     .mark_prompt_memory_extract_job_skipped(
                         job.id,
                         "skip",
-                        skip_reason,
+                        skip.reason.as_deref().unwrap_or("no reusable memory"),
                         job.next_retry_at,
                     )
                     .await?;
-                info!(
-                    worker_id,
-                    project,
-                    prompt_memory_extract_job_id = %job.id,
-                    pool_fingerprint = %job.pool_fingerprint,
-                    skip_reason,
-                    "prompt memory extract job skipped by LLM"
-                );
                 return Ok(ExtractPoolOutcome::Skipped);
             }
             PromptMemoryPoolExtraction::Create(candidate) => {
-                // 不再按 scope_key 或文本相似度强行合并，防止配置/方案演进被吞掉。
-                let topic_id = self
-                    .ensure_topic_for_candidate(project, &candidate, None)
-                    .await?;
-                let prompt_memory = prompt_memory_from_candidate(
-                    &candidate,
-                    Some(topic_id),
-                    None,
-                    1,
-                    None,
-                    "initial",
-                    None,
-                );
-                let (prompt_memory, binding) = self
-                    .save_prompt_memory_with_source_bindings(
-                        prompt_memory,
-                        candidate.source_prompt_run_ids.clone(),
-                        candidate.source_prompt_run_tag_ids.clone(),
-                        true,
-                    )
-                    .await?;
-                self.timeline_store
-                    .mark_prompt_memory_extract_job_succeeded(
-                        job.id,
-                        "create",
-                        Some(prompt_memory.id),
-                    )
-                    .await?;
-                info!(
-                    worker_id,
-                    project,
-                    prompt_memory_extract_job_id = %job.id,
-                    pool_fingerprint = %job.pool_fingerprint,
-                    prompt_memory_id = %prompt_memory.id,
-                    topic_id = %topic_id,
-                    title = %prompt_memory.title,
-                    source_prompt_run_count = binding.source_prompt_run_count,
-                    source_prompt_run_tag_count = binding.source_prompt_run_tag_count,
-                    "prompt memory extract sweep created initial knowledge point"
-                );
+                (candidate, None, 0, false, None, None)
             }
-            PromptMemoryPoolExtraction::CreateParallel(parallel) => {
-                let inherited_topic_id = current_target.as_ref().and_then(|memory| memory.topic_id);
-                let topic_id = self
-                    .ensure_topic_for_candidate(project, &parallel.candidate, inherited_topic_id)
-                    .await?;
-                let (relation_type, related_id, result_type) =
-                    ("parallel", parallel.related_prompt_memory_id, "parallel");
-                let prompt_memory = prompt_memory_from_candidate(
-                    &parallel.candidate,
-                    Some(topic_id),
-                    None,
-                    1,
-                    None,
-                    relation_type,
-                    related_id,
-                );
-                let (prompt_memory, binding) = self
-                    .save_prompt_memory_with_source_bindings(
-                        prompt_memory,
-                        parallel.candidate.source_prompt_run_ids.clone(),
-                        parallel.candidate.source_prompt_run_tag_ids.clone(),
-                        true,
-                    )
-                    .await?;
-                self.timeline_store
-                    .mark_prompt_memory_extract_job_succeeded(
-                        job.id,
-                        result_type,
-                        Some(prompt_memory.id),
-                    )
-                    .await?;
-                info!(
-                    worker_id,
-                    project,
-                    prompt_memory_extract_job_id = %job.id,
-                    prompt_memory_id = %prompt_memory.id,
-                    topic_id = %topic_id,
-                    reason = parallel.reason.as_deref(),
-                    relation_type,
-                    confidence = parallel.confidence,
-                    source_prompt_run_count = binding.source_prompt_run_count,
-                    "prompt memory extract sweep persisted parallel decision"
-                );
-            }
-            PromptMemoryPoolExtraction::CreateVersion(version) => {
-                let target = current_target.as_ref();
-                let topic_id = self
-                    .ensure_topic_for_candidate(
-                        project,
-                        &version.candidate,
-                        target.and_then(|memory| memory.topic_id),
-                    )
-                    .await?;
-                let series_id = target
-                    .map(|memory| memory.knowledge_series_id.unwrap_or(memory.id))
-                    .unwrap_or(version.target_prompt_memory_id);
-                let next_version_no = existing_prompt_memories
-                    .iter()
-                    .filter(|memory| Some(memory.id) != target_id)
-                    .chain(current_target.iter())
-                    .filter(|memory| {
-                        memory.knowledge_series_id.unwrap_or(memory.id) == series_id
-                            || memory.id == version.target_prompt_memory_id
-                    })
-                    .map(|memory| memory.version_no.max(1))
-                    .max()
-                    .unwrap_or(1)
-                    .saturating_add(1);
-                let prompt_memory = prompt_memory_from_candidate(
-                    &version.candidate,
-                    Some(topic_id),
-                    Some(series_id),
-                    next_version_no,
-                    Some(version.target_prompt_memory_id),
-                    "version_update",
-                    Some(version.target_prompt_memory_id),
-                );
-                let (prompt_memory, binding) = self
-                    .save_prompt_memory_with_source_bindings(
-                        prompt_memory,
-                        version.candidate.source_prompt_run_ids.clone(),
-                        version.candidate.source_prompt_run_tag_ids.clone(),
-                        true,
-                    )
-                    .await?;
-                self.timeline_store
-                    .mark_prompt_memory_extract_job_succeeded(
-                        job.id,
-                        "new_version",
-                        Some(prompt_memory.id),
-                    )
-                    .await?;
-                info!(
-                    worker_id,
-                    project,
-                    prompt_memory_extract_job_id = %job.id,
-                    prompt_memory_id = %prompt_memory.id,
-                    topic_id = %topic_id,
-                    knowledge_series_id = %series_id,
-                    version_no = next_version_no,
-                    previous_version_id = %version.target_prompt_memory_id,
-                    reason = version.reason.as_deref(),
-                    confidence = version.confidence,
-                    source_prompt_run_count = binding.source_prompt_run_count,
-                    "prompt memory extract sweep created new knowledge version"
-                );
-            }
-            PromptMemoryPoolExtraction::CreateConflict(conflict) => {
-                let target = current_target.as_ref();
-                let topic_id = self
-                    .ensure_topic_for_candidate(
-                        project,
-                        &conflict.candidate,
-                        target.and_then(|memory| memory.topic_id),
-                    )
-                    .await?;
-                let prompt_memory = prompt_memory_from_candidate(
-                    &conflict.candidate,
-                    Some(topic_id),
-                    None,
-                    1,
-                    None,
-                    "conflict",
-                    Some(conflict.target_prompt_memory_id),
-                );
-                let prompt_memory = self.save_prompt_memory_record_only(prompt_memory).await?;
-                let binding = self
-                    .bind_sources_to_prompt_memory(
-                        prompt_memory.id,
-                        prompt_memory.project.as_deref(),
-                        "conflict",
-                        conflict.candidate.source_prompt_run_ids.clone(),
-                        conflict.candidate.source_prompt_run_tag_ids.clone(),
-                    )
-                    .await?;
-                self.timeline_store
-                    .mark_prompt_memory_extract_job_succeeded(
-                        job.id,
-                        "conflict",
-                        Some(prompt_memory.id),
-                    )
-                    .await?;
-                info!(
-                    worker_id,
-                    project,
-                    prompt_memory_extract_job_id = %job.id,
-                    prompt_memory_id = %prompt_memory.id,
-                    topic_id = %topic_id,
-                    related_memory_id = %conflict.target_prompt_memory_id,
-                    reason = conflict.reason.as_deref(),
-                    confidence = conflict.confidence,
-                    source_prompt_run_count = binding.source_prompt_run_count,
-                    "prompt memory extract sweep recorded conflicting knowledge point"
-                );
-            }
-        }
+            PromptMemoryPoolExtraction::UpdateMemory(v) => (
+                v.candidate,
+                Some(v.target_prompt_memory_id),
+                v.expected_revision_no,
+                true,
+                v.reason,
+                v.confidence,
+            ),
+            PromptMemoryPoolExtraction::MergeIntoExisting(v) => (
+                v.candidate,
+                Some(v.prompt_memory_id),
+                v.expected_revision_no,
+                false,
+                v.reason,
+                v.confidence,
+            ),
+        };
+        ensure!(
+            candidate.project.as_deref() == Some(project),
+            "candidate project mismatch"
+        );
+        ensure!(
+            candidate
+                .source_prompt_run_ids
+                .iter()
+                .all(|id| job.pool_run_ids.contains(id)),
+            "source run outside extraction pool"
+        );
+        let consumed = candidate.source_prompt_run_ids.clone();
+        let (saved, action) = if let Some(id) = target {
+            let current = self
+                .timeline_store
+                .get_prompt_memory(id)
+                .await?
+                .context("target no longer exists")?;
+            ensure!(
+                current.project.as_deref() == Some(project),
+                "target project mismatch"
+            );
+            ensure!(
+                current.revision_no == expected_revision,
+                "revision conflict; re-evaluate complete current card"
+            );
+            let saved = self
+                .timeline_store
+                .update_prompt_memory_in_place(
+                    &current,
+                    updating.then_some(&candidate),
+                    &candidate.source_prompt_run_ids,
+                    &candidate.source_prompt_run_tag_ids,
+                )
+                .await?;
+            (saved, if updating { "update_memory" } else { "merge" })
+        } else {
+            let memory = prompt_memory_from_candidate(&candidate, None);
+            let (saved, _) = self
+                .save_prompt_memory_with_source_bindings(
+                    memory,
+                    candidate.source_prompt_run_ids.clone(),
+                    candidate.source_prompt_run_tag_ids.clone(),
+                    true,
+                )
+                .await?;
+            (saved, "create")
+        };
+        self.timeline_store
+            .mark_prompt_memory_extract_job_succeeded(job.id, action, Some(saved.id))
+            .await?;
+        info!(worker_id, project, action, prompt_memory_id=%saved.id, topic_id=?saved.topic_id,
+            revision_no=saved.revision_no, reason, confidence, source_count=consumed.len(), "two-layer memory extraction persisted");
         Ok(ExtractPoolOutcome::Succeeded(consumed))
     }
 
@@ -2098,34 +1822,27 @@ fn normalize_prompt_memory_lifecycle_job_config(
 fn prompt_memory_from_candidate(
     candidate: &PromptMemoryCandidate,
     topic_id: Option<Uuid>,
-    knowledge_series_id: Option<Uuid>,
-    version_no: u32,
-    previous_version_id: Option<Uuid>,
-    relation_type: &str,
-    related_memory_id: Option<Uuid>,
 ) -> PromptMemory {
     PromptMemory {
         id: candidate.id,
         topic_id,
-        knowledge_series_id: knowledge_series_id.or(Some(candidate.id)),
-        version_no: version_no.max(1),
-        previous_version_id,
-        relation_type: normalize_relation_type(Some(relation_type)),
-        related_memory_id,
-        environment: normalize_environment(candidate.environment.as_deref()),
-        fact_time: candidate.fact_time,
-        verification_status: normalize_verification_status(Some(&candidate.verification_status)),
+        revision_no: 1,
+        // Retained storage columns are compatibility defaults, never LLM outputs.
+        environment: None,
+        fact_time: None,
+        verification_status: "unknown".into(),
         scope_key: candidate.scope_key.clone(),
         project: candidate.project.clone(),
         title: candidate.title.clone(),
         prompt: candidate.prompt.clone(),
         rationale: candidate.rationale.clone(),
         remark: candidate.remark.clone(),
-        status: "active".to_string(),
+        status: "active".into(),
         invalid_at: None,
         superseded_by: None,
         metadata: candidate.metadata.clone(),
         created_at: candidate.created_at,
+        updated_at: candidate.created_at,
     }
 }
 
@@ -2391,8 +2108,10 @@ mod tests {
     mod extraction_sweep;
     mod global_recall;
     mod governance;
+    mod project_boundaries;
     mod sqlite;
-    mod topic_boundaries;
+    mod topic_refine;
+    mod two_layer;
     mod worker_timeouts;
 
     use std::{
@@ -2516,10 +2235,7 @@ mod tests {
                 .collect())
         }
 
-        async fn find_memory_topics_for_extraction(
-            &self,
-            project: &str,
-        ) -> Result<Vec<MemoryTopic>> {
+        async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>> {
             Ok(self
                 .state
                 .lock()
@@ -2529,6 +2245,27 @@ mod tests {
                 .filter(|topic| topic.project == project)
                 .cloned()
                 .collect())
+        }
+
+        async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>> {
+            anyhow::bail!("use SQLite for topic worker tests")
+        }
+        async fn find_unclassified_prompt_memories(
+            &self,
+            _: &str,
+            _: u64,
+        ) -> Result<Vec<PromptMemory>> {
+            anyhow::bail!("use SQLite for topic worker tests")
+        }
+        async fn find_memory_topic_counts(&self, _: &str) -> Result<HashMap<Uuid, u64>> {
+            anyhow::bail!("use SQLite for topic worker tests")
+        }
+        async fn bind_prompt_memory_topics(
+            &self,
+            _: &str,
+            _: &[crate::storage::PromptMemoryTopicAssignment],
+        ) -> Result<Vec<(Uuid, Uuid)>> {
+            anyhow::bail!("use SQLite for topic worker tests")
         }
 
         async fn get_prompt_memory(&self, id: Uuid) -> Result<Option<PromptMemory>> {
@@ -2573,6 +2310,49 @@ mod tests {
             state.saved_prompt_memories.push(memory);
             state.prompt_memories += 1;
             Ok(topic)
+        }
+
+        async fn update_prompt_memory_in_place(
+            &self,
+            expected: &PromptMemory,
+            candidate: Option<&PromptMemoryCandidate>,
+            run_ids: &[Uuid],
+            tag_ids: &[Uuid],
+        ) -> Result<PromptMemory> {
+            let next = expected.next_revision(candidate)?;
+            {
+                let mut state = self.state.lock().unwrap();
+                let current = state
+                    .saved_prompt_memories
+                    .iter_mut()
+                    .find(|m| m.id == expected.id)
+                    .context("missing target")?;
+                ensure!(
+                    current.revision_no == expected.revision_no
+                        && current.project == expected.project,
+                    "revision conflict"
+                );
+                *current = next.clone();
+            }
+            let sources: Vec<_> = run_ids
+                .iter()
+                .map(|id| PromptMemorySource {
+                    id: deterministic_prompt_memory_source_id(next.id, *id),
+                    prompt_memory_id: next.id,
+                    prompt_run_id: *id,
+                    project: next.project.clone(),
+                    relation_role: "evidence".into(),
+                    created_at: next.updated_at,
+                })
+                .collect();
+            self.upsert_prompt_memory_sources(&sources).await?;
+            self.bind_prompt_runs_to_prompt_memory(next.id, run_ids)
+                .await?;
+            self.mark_prompt_runs_memory_extracted(run_ids, next.updated_at)
+                .await?;
+            self.bind_prompt_run_tags_to_prompt_memory(next.id, tag_ids)
+                .await?;
+            Ok(next)
         }
 
         async fn update_prompt_memory_lifecycle(
@@ -3098,11 +2878,7 @@ mod tests {
         PromptMemory {
             id,
             topic_id: None,
-            knowledge_series_id: Some(id),
-            version_no: 1,
-            previous_version_id: None,
-            relation_type: "initial".to_string(),
-            related_memory_id: None,
+            revision_no: 1,
             environment: Some("general".to_string()),
             fact_time: Some(Utc::now()),
             verification_status: "unknown".to_string(),
@@ -3117,6 +2893,7 @@ mod tests {
             superseded_by: None,
             metadata: json!({}),
             created_at: Utc::now(),
+            updated_at: Utc::now(),
         }
     }
 
@@ -3152,7 +2929,8 @@ mod tests {
         let timeline_store = Arc::new(RecordingTimelineStore::default());
         let memory_service = MemoryService::new(timeline_store.clone());
 
-        let prompt_memory = sample_prompt_memory(Uuid::new_v4(), "scope-1", "Prompt", "Prompt content");
+        let prompt_memory =
+            sample_prompt_memory(Uuid::new_v4(), "scope-1", "Prompt", "Prompt content");
 
         memory_service
             .save_prompt_memory(prompt_memory)
@@ -3170,7 +2948,8 @@ mod tests {
         let source_prompt_run_id = Uuid::new_v4();
         let source_prompt_run_tag_id = Uuid::new_v4();
 
-        let prompt_memory = sample_prompt_memory(Uuid::new_v4(), "scope-1", "Prompt", "Prompt content");
+        let prompt_memory =
+            sample_prompt_memory(Uuid::new_v4(), "scope-1", "Prompt", "Prompt content");
 
         let (_prompt_memory, binding_result) = memory_service
             .save_prompt_memory_with_source_bindings(
@@ -3365,6 +3144,7 @@ mod tests {
     fn test_config() -> crate::config::AppConfig {
         crate::config::AppConfig {
             admin_token: None,
+            mcp_read_only: false,
             app_name: "Shrimp Memory Test".to_string(),
             server_addr: "127.0.0.1:0".to_string(),
             storage: crate::config::StorageConfig::Mysql(crate::config::MysqlConfig {
@@ -3381,6 +3161,7 @@ mod tests {
                 max_attempts: 6,
             },
             prompt_memory_extract_jobs: crate::config::PromptMemoryExtractJobConfig::default(),
+            prompt_memory_topic_jobs: crate::config::PromptMemoryTopicJobConfig::default(),
             prompt_memory_lifecycle_jobs: crate::config::PromptMemoryLifecycleJobConfig::default(),
         }
     }
@@ -3511,11 +3292,18 @@ mod tests {
             );
             let request: crate::api::CreatePromptRunRequest =
                 serde_json::from_str(&arguments).unwrap();
-            let result = service.save_prompt_run(request.into_domain()).await.unwrap();
+            let result = service
+                .save_prompt_run(request.into_domain())
+                .await
+                .unwrap();
             let expected: BigDecimal = expected.parse().unwrap();
             assert_eq!(result.duration_seconds.as_ref(), Some(&expected));
             assert_eq!(
-                result.duration_seconds.as_ref().unwrap().fractional_digit_count(),
+                result
+                    .duration_seconds
+                    .as_ref()
+                    .unwrap()
+                    .fractional_digit_count(),
                 3
             );
             assert_eq!(
@@ -3559,244 +3347,6 @@ mod tests {
         let state = timeline_store.state.lock().unwrap();
         assert_eq!(state.prompt_run_tags, 1);
         assert_eq!(state.prompt_runs, 0);
-    }
-
-    #[tokio::test]
-    async fn four_rule_extraction_preserves_versions_parallel_conflict_and_many_to_many_sources() {
-        let timeline_store = Arc::new(RecordingTimelineStore::default());
-        let memory_service = MemoryService::new(timeline_store.clone());
-        let now = Utc::now();
-        let shared_run_id = Uuid::new_v4();
-        let run_v2 = Uuid::new_v4();
-        let run_conflict = Uuid::new_v4();
-
-        let dummy_job = PromptMemoryExtractJob {
-            id: Uuid::new_v4(),
-            project: "shrimp-memory-rs".to_string(),
-            pool_fingerprint: "fp-1".to_string(),
-            pool_run_ids: vec![shared_run_id],
-            pool_start_created_at: now,
-            pool_end_created_at: now,
-            status: "running".to_string(),
-            attempt_count: 1,
-            max_attempts: 6,
-            next_retry_at: now,
-            locked_at: Some(now),
-            locked_by: Some("worker-1".to_string()),
-            skip_reason: None,
-            last_error: None,
-            result_prompt_memory_id: None,
-            result_type: None,
-            metadata: json!({}),
-            created_at: now,
-        };
-
-        // 1. Initial creation (30m production)
-        let v1_id = Uuid::new_v4();
-        let v1_candidate = PromptMemoryCandidate {
-            id: v1_id,
-            topic_key: Some("memory-extraction-policy".to_string()),
-            topic_title: Some("Memory 提取策略".to_string()),
-            topic_description: None,
-            scope_key: "project/shrimp-memory-rs/memory-extraction-policy/interval".to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
-            title: "提取频率为 30 分钟".to_string(),
-            prompt: "线上当前提取间隔为 30 分钟。".to_string(),
-            rationale: Some("用于核对线上配置。".to_string()),
-            remark: None,
-            environment: Some("production".to_string()),
-            fact_time: Some(now),
-            verification_status: "verified_production".to_string(),
-            source_prompt_run_ids: vec![shared_run_id],
-            source_prompt_run_tag_ids: vec![],
-            confidence: Some(0.92),
-            metadata: json!({}),
-            created_at: now,
-        };
-        memory_service
-            .apply_prompt_memory_pool_extraction(
-                "worker-1",
-                "shrimp-memory-rs",
-                &dummy_job,
-                &[],
-                PromptMemoryPoolExtraction::Create(v1_candidate),
-            )
-            .await
-            .expect("apply v1 create");
-
-        let existing_after_v1 = timeline_store
-            .state
-            .lock()
-            .unwrap()
-            .saved_prompt_memories
-            .clone();
-        assert_eq!(existing_after_v1.len(), 1);
-        assert_eq!(existing_after_v1[0].version_no, 1);
-        assert_eq!(existing_after_v1[0].knowledge_series_id, Some(v1_id));
-
-        // 2. Version update (30m -> 10m): MUST NOT be swallowed even with identical scope_key!
-        let v2_id = Uuid::new_v4();
-        let v2_candidate = PromptMemoryCandidate {
-            id: v2_id,
-            topic_key: Some("memory-extraction-policy".to_string()),
-            topic_title: Some("Memory 提取策略".to_string()),
-            topic_description: None,
-            scope_key: "project/shrimp-memory-rs/memory-extraction-policy/interval".to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
-            title: "提取频率调整为 10 分钟".to_string(),
-            prompt: "线上提取间隔已从 30 分钟调整为 10 分钟。".to_string(),
-            rationale: Some("配置演进。".to_string()),
-            remark: None,
-            environment: Some("production".to_string()),
-            fact_time: Some(now + ChronoDuration::minutes(5)),
-            verification_status: "verified_production".to_string(),
-            source_prompt_run_ids: vec![run_v2],
-            source_prompt_run_tag_ids: vec![],
-            confidence: Some(0.95),
-            metadata: json!({}),
-            created_at: now + ChronoDuration::minutes(5),
-        };
-        memory_service
-            .apply_prompt_memory_pool_extraction(
-                "worker-1",
-                "shrimp-memory-rs",
-                &dummy_job,
-                &existing_after_v1,
-                PromptMemoryPoolExtraction::CreateVersion(PromptMemoryVersionCandidate {
-                    candidate: v2_candidate.clone(),
-                    target_prompt_memory_id: v1_id,
-                    reason: Some("30m -> 10m".to_string()),
-                    confidence: Some(0.95),
-                }),
-            )
-            .await
-            .expect("apply v2 version");
-
-        // Retry same v2 idempotently -> should not duplicate memory or sources
-        memory_service
-            .apply_prompt_memory_pool_extraction(
-                "worker-1",
-                "shrimp-memory-rs",
-                &dummy_job,
-                &existing_after_v1,
-                PromptMemoryPoolExtraction::CreateVersion(PromptMemoryVersionCandidate {
-                    candidate: v2_candidate,
-                    target_prompt_memory_id: v1_id,
-                    reason: Some("30m -> 10m".to_string()),
-                    confidence: Some(0.95),
-                }),
-            )
-            .await
-            .expect("retry v2 version idempotently");
-
-        let existing_after_v2 = timeline_store
-            .state
-            .lock()
-            .unwrap()
-            .saved_prompt_memories
-            .clone();
-        assert_eq!(existing_after_v2.len(), 2);
-        let v2 = existing_after_v2.iter().find(|m| m.id == v2_id).unwrap();
-        assert_eq!(v2.version_no, 2);
-        assert_eq!(v2.knowledge_series_id, Some(v1_id));
-        assert_eq!(v2.previous_version_id, Some(v1_id));
-        assert_eq!(v2.relation_type, "version_update");
-        assert_eq!(v2.topic_id, existing_after_v1[0].topic_id);
-
-        // 3. Parallel (local vs production) reusing shared_run_id -> many-to-many sources!
-        let parallel_id = Uuid::new_v4();
-        let parallel_candidate = PromptMemoryCandidate {
-            id: parallel_id,
-            topic_key: Some("memory-extraction-policy".to_string()),
-            topic_title: Some("Memory 提取策略".to_string()),
-            topic_description: None,
-            scope_key: "project/shrimp-memory-rs/memory-extraction-policy/local-ab".to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
-            title: "本地 A/B 回放频率设为 15 秒".to_string(),
-            prompt: "本地 A/B 新库通过环境变量把扫描间隔调为 15 秒，不影响线上配置。".to_string(),
-            rationale: None,
-            remark: None,
-            environment: Some("local".to_string()),
-            fact_time: Some(now + ChronoDuration::minutes(10)),
-            verification_status: "verified_local".to_string(),
-            source_prompt_run_ids: vec![shared_run_id],
-            source_prompt_run_tag_ids: vec![],
-            confidence: Some(0.9),
-            metadata: json!({}),
-            created_at: now + ChronoDuration::minutes(10),
-        };
-        memory_service
-            .apply_prompt_memory_pool_extraction(
-                "worker-1",
-                "shrimp-memory-rs",
-                &dummy_job,
-                &existing_after_v2,
-                PromptMemoryPoolExtraction::CreateParallel(PromptMemoryParallelCandidate {
-                    candidate: parallel_candidate,
-                    related_prompt_memory_id: Some(v2_id),
-                    reason: Some("本地与线上配置并列共存".to_string()),
-                    confidence: Some(0.9),
-                }),
-            )
-            .await
-            .expect("apply parallel");
-
-        // 4. Conflict
-        let conflict_id = Uuid::new_v4();
-        let conflict_candidate = PromptMemoryCandidate {
-            id: conflict_id,
-            topic_key: Some("memory-extraction-policy".to_string()),
-            topic_title: Some("Memory 提取策略".to_string()),
-            topic_description: None,
-            scope_key: "project/shrimp-memory-rs/memory-extraction-policy/interval-conflict"
-                .to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
-            title: "线上实际仍是 30 分钟（待核对）".to_string(),
-            prompt: "线上容器疑似未重建，实际仍按 30 分钟扫描。".to_string(),
-            rationale: None,
-            remark: None,
-            environment: Some("production".to_string()),
-            fact_time: Some(now + ChronoDuration::minutes(12)),
-            verification_status: "deployed_unverified".to_string(),
-            source_prompt_run_ids: vec![run_conflict],
-            source_prompt_run_tag_ids: vec![],
-            confidence: Some(0.74),
-            metadata: json!({}),
-            created_at: now + ChronoDuration::minutes(12),
-        };
-        memory_service
-            .apply_prompt_memory_pool_extraction(
-                "worker-1",
-                "shrimp-memory-rs",
-                &dummy_job,
-                &existing_after_v2,
-                PromptMemoryPoolExtraction::CreateConflict(PromptMemoryConflictCandidate {
-                    candidate: conflict_candidate,
-                    target_prompt_memory_id: v2_id,
-                    reason: Some("与 v2 线上 10 分钟结论冲突，保留双方".to_string()),
-                    confidence: Some(0.74),
-                }),
-            )
-            .await
-            .expect("apply conflict");
-
-        let state = timeline_store.state.lock().unwrap();
-        assert_eq!(state.saved_prompt_memories.len(), 4);
-        assert_eq!(state.memory_topics.len(), 1);
-        // shared_run_id supports BOTH v1 and parallel (many-to-many!)
-        let shared_links = state
-            .prompt_memory_sources
-            .iter()
-            .filter(|source| source.prompt_run_id == shared_run_id)
-            .count();
-        assert_eq!(shared_links, 2);
-        let conflict_mem = state
-            .saved_prompt_memories
-            .iter()
-            .find(|m| m.id == conflict_id)
-            .unwrap();
-        assert_eq!(conflict_mem.relation_type, "conflict");
-        assert_eq!(conflict_mem.related_memory_id, Some(v2_id));
     }
 
     #[test]

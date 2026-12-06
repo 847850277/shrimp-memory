@@ -5,11 +5,19 @@ use crate::{domain::deterministic_memory_topic_id, storage::query::RecallMemoryQ
 
 fn row(id: Uuid, status: &str) -> serde_json::Value {
     json!({"id":id, "project":"demo","scope_key":"demo/a","title":"标题","prompt":"正文","status":status,
-           "metadata":"{}", "created_at":"2026-06-15 12:00:00.000000"})
+           "metadata":"{}", "revision_no":1, "updated_at":"2026-06-15 12:00:00.000000", "created_at":"2026-06-15 12:00:00.000000"})
 }
 
 fn rows(data: serde_json::Value) -> Value {
-    rbs::to_value(data).unwrap()
+    if let serde_json::Value::Array(items) = data {
+        return Value::Array(items.into_iter().map(rows).collect());
+    }
+    let revision = data.get("revision_no").and_then(serde_json::Value::as_u64);
+    let mut value = rbs::to_value(data).unwrap();
+    if let Some(revision) = revision {
+        value["revision_no"] = Value::U32(revision as u32);
+    }
+    value
 }
 
 #[tokio::test]
@@ -26,7 +34,7 @@ async fn full_tree_and_run_tags_use_limits_within_mysql_signed_range() {
     let tree = console::project_tree_in_transaction(&db, "demo", false, "")
         .await
         .unwrap();
-    assert_eq!(tree.topics.iter().flat_map(|t| &t.series).count(), 250);
+    assert_eq!(tree.topics.iter().flat_map(|t| &t.memories).count(), 250);
     PromptRunTagMapper::query(
         &db,
         &crate::storage::PromptRunTagReadQuery::all_by_prompt_run("run"),
@@ -46,61 +54,6 @@ async fn full_tree_and_run_tags_use_limits_within_mysql_signed_range() {
             Some(i64::MAX as u64),
             "{sql}"
         );
-    }
-}
-
-#[tokio::test]
-async fn recall_mapper_returns_series_max_before_limit_and_orders_context() {
-    let id = Uuid::new_v4();
-    let db = RecordingExecutor::new(Ok(1), None);
-    let mut record = rows(row(id, "active"));
-    record["latest_version_no"] = Value::U32(7);
-    for (project, context_order) in [(Some("demo"), true), (Some("demo"), false), (None, false)] {
-        db.replies
-            .lock()
-            .unwrap()
-            .push_back(Value::Array(vec![record.clone()]));
-        let out = PromptMemoryMapper::recall_candidates(
-            &db,
-            &RecallMemoryQuery {
-                memory_id: None,
-                project: project.map(String::from),
-                search_terms: Vec::new(),
-                limit: 1,
-                context_order,
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(out[0].latest_version_no, Some(7));
-        assert_eq!(
-            out.into_iter().next().unwrap().into_domain().unwrap().id,
-            id
-        );
-        let statements = db.statements.lock().unwrap();
-        let (sql, args) = statements.last().unwrap();
-        if context_order {
-            assert!(sql.contains("MAX(version_no)") && sql.contains("GROUP BY project, series_id"));
-            assert!(sql.contains("heads.series_project <=> prompt_memories.project"));
-            assert!(sql.contains("FIELD(verification_status"));
-        } else {
-            assert!(
-                sql.contains("MAX(v.version_no)")
-                    && sql.contains("v.project <=> prompt_memories.project")
-            );
-            assert!(sql.contains("root.id = candidates.series_id"));
-            assert!(sql.contains("LIMIT ?") && sql.contains(") AS candidates"));
-        }
-        let predicates = if project.is_none() {
-            0
-        } else if context_order {
-            2
-        } else {
-            1
-        };
-        assert_eq!(sql.matches("AND project = ?").count(), predicates);
-        assert_eq!(args.len(), predicates + 1);
-        assert_eq!(args.last().unwrap().as_u64(), Some(1));
     }
 }
 
@@ -126,12 +79,12 @@ async fn memory_keywords_bind_literal_patterns_and_limit_only_active_history_in_
             .await
             .unwrap();
         let (sql, args) = db.statements.lock().unwrap().pop().unwrap();
-        assert!(sql.contains("UNION DISTINCT SELECT candidate_id, series_id FROM keyword_matches"));
+        assert!(sql.contains("UNION DISTINCT SELECT candidate_id FROM keyword_matches"));
         assert!(sql.contains("WHERE m.status = 'active' AND m.invalid_at IS NULL"));
         assert!(sql.contains("t.project = m.project AND t.status = 'active'"));
         assert_eq!(sql.contains("AND m.project = ?"), project.is_some());
         assert_eq!(sql.contains("AND project = ?"), project.is_some());
-        assert!(sql.contains("ORDER BY match_priority, m.created_at DESC, m.id DESC LIMIT ?"));
+        assert!(sql.contains("ORDER BY match_priority, m.updated_at DESC, m.id DESC LIMIT ?"));
         assert_eq!(sql.matches("LIMIT ?").count(), 2);
         assert!(!sql.contains(literal) && !sql.contains("路径") && !sql.contains("prompt_runs"));
         for column in [
@@ -218,7 +171,6 @@ async fn recall_reads_bind_candidate_ids_scope_and_limits() {
         PromptRunMapper::query(&db, &runs).await.unwrap();
         let mut memories = PromptMemoryReadQuery::by_id(&first);
         memories.project = project.clone();
-        memories.knowledge_series_id = Some(first.clone());
         read_prompt_memories(&db, &memories).await.unwrap();
 
         let sql = db.statements.lock().unwrap().drain(..).collect::<Vec<_>>();
@@ -227,7 +179,7 @@ async fn recall_reads_bind_candidate_ids_scope_and_limits() {
             ("prompt_memory_id IN", 1000),
             ("prompt_run_id IN", 200),
             ("id IN", 100),
-            ("knowledge_series_id = ?", 1),
+            ("id = ?", 1),
         ]) {
             assert!(sql.contains(predicate) && sql.contains("LIMIT ?"), "{sql}");
             assert_eq!(sql.contains("AND project = ?"), project.is_some(), "{sql}");
@@ -275,10 +227,10 @@ async fn key_drilldown_pages_past_unrelated_legacy_rows_before_applying_result_l
         first.contains("t.catalog_project = prompt_memories.project")
             && first.contains("t.catalog_key = ?")
     );
-    assert!(first.contains("ORDER BY created_at DESC, id DESC LIMIT ?"));
+    assert!(first.contains("ORDER BY updated_at DESC, id DESC LIMIT ?"));
     assert_eq!(params.last().unwrap().as_u64(), Some(32));
     let (next, args) = &statements[1];
-    assert!(next.contains("created_at < ?") && next.contains("id < ?"));
+    assert!(next.contains("updated_at < ?") && next.contains("id < ?"));
     assert!(args.contains(&Value::from(Uuid::from_u128(100).to_string())));
 }
 
@@ -351,9 +303,9 @@ async fn merge_sql_validates_before_writing_and_scopes_moves_and_archive() {
     let sql = db.statements.lock().unwrap();
     assert!(sql[0].0.ends_with("FOR UPDATE"));
     assert!(sql[2].0.contains("ON DUPLICATE KEY UPDATE"));
-    assert!(sql[4]
-        .0
-        .contains("SET topic_id = ? WHERE project = ? AND topic_id = ?"));
+    assert!(sql[4].0.contains(
+        "SET revision_no = revision_no + 1, topic_id = ? WHERE project = ? AND topic_id = ?"
+    ));
     assert_eq!(
         sql[4].1,
         vec![

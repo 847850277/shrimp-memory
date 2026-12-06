@@ -1,9 +1,5 @@
 use anyhow::{anyhow, ensure, Context, Result};
 
-use crate::domain::{
-    normalize_environment, normalize_topic_key, normalize_verification_status,
-};
-
 use super::{
     text::{compact_text, extract_json_object, normalize_scope_key, sanitize_card_references},
     types::{
@@ -26,20 +22,6 @@ pub(super) fn parse_prompt_memory_pool_response(
             )
         })?;
 
-    memory.topic_key = memory
-        .topic_key
-        .filter(|value| !value.trim().is_empty())
-        .map(|value| normalize_topic_key(&value));
-    memory.topic_title = memory
-        .topic_title
-        .map(|value| sanitize_card_references(&value))
-        .map(|value| compact_text(&value, 120))
-        .filter(|value| !value.is_empty());
-    memory.topic_description = memory
-        .topic_description
-        .map(|value| sanitize_card_references(&value))
-        .map(|value| compact_text(&value, 240))
-        .filter(|value| !value.is_empty());
     memory.title = memory
         .title
         .map(|value| compact_text(&value, 120))
@@ -57,14 +39,6 @@ pub(super) fn parse_prompt_memory_pool_response(
         .remark
         .map(|value| sanitize_card_references(&value))
         .map(|value| compact_text(&value, 300))
-        .filter(|value| !value.is_empty());
-    memory.environment = normalize_environment(memory.environment.as_deref());
-    memory.verification_status = Some(normalize_verification_status(
-        memory.verification_status.as_deref(),
-    ));
-    memory.fact_time = memory
-        .fact_time
-        .map(|value| value.trim().to_string())
         .filter(|value| !value.is_empty());
     memory.scope_key = memory
         .scope_key
@@ -143,8 +117,6 @@ pub(super) fn parse_prompt_memory_dedup_response(
             decision.decision = Some("merge".to_string());
         } else if decision.reject_reason.is_some() || decision.skip_reason.is_some() {
             decision.decision = Some("reject".to_string());
-        } else {
-            decision.decision = Some("parallel".to_string());
         }
     }
 
@@ -153,17 +125,8 @@ pub(super) fn parse_prompt_memory_dedup_response(
 
 fn normalize_dedup_decision(raw: &str) -> String {
     match raw.trim().to_ascii_lowercase().as_str() {
-        "merge" | "merge_into_existing" | "confirm" => "merge".to_string(),
-        "new_version" | "version" | "version_update" | "supersede" | "update" => {
-            "new_version".to_string()
-        }
-        "parallel" | "coexist" => "parallel".to_string(),
-        "new_topic" | "independent" | "different_topic" | "create" | "create_new" => {
-            "new_topic".to_string()
-        }
-        "conflict" | "contradiction" => "conflict".to_string(),
-        "reject" | "skip" => "reject".to_string(),
-        other => other.to_string(),
+        "skip" => "reject".into(),
+        other => other.into(),
     }
 }
 

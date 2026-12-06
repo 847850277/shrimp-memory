@@ -101,6 +101,9 @@ impl PromptRunTagRowModel {
             confidence: self
                 .confidence
                 .as_deref()
+                .map(str::trim)
+                // MySQL's nullable CAST may be decoded as an empty string by RBDC.
+                .filter(|value| !value.is_empty())
                 .map(str::parse::<f32>)
                 .transpose()
                 .with_context(|| {
@@ -116,5 +119,29 @@ impl PromptRunTagRowModel {
             })?,
             created_at: parse_mysql_datetime_from_east8(&self.created_at)?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nullable_confidence_round_trips_from_mysql() -> Result<()> {
+        for (raw, expected) in [
+            (None, None),
+            (Some(""), None),
+            (Some("0.8750"), Some(0.875)),
+        ] {
+            let row: PromptRunTagRowModel = serde_json::from_value(serde_json::json!({
+                "id": Uuid::new_v4(), "prompt_run_id": Uuid::new_v4(),
+                "prompt_memory_id": null, "project": "ab", "tag_type": "topic",
+                "tag_value": "test", "label": null, "source": "test",
+                "confidence": raw, "evidence": null, "status": "active",
+                "metadata": "{}", "created_at": "2026-12-06 00:00:00"
+            }))?;
+            assert_eq!(row.into_domain()?.confidence, expected);
+        }
+        Ok(())
     }
 }

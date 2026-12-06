@@ -416,7 +416,19 @@ async fn incremental_columns_on_imported_tables_precede_charset_conversion() {
         .iter()
         .filter(|s| s.contains(" ADD COLUMN ") && (s.contains(" VARCHAR(") || s.contains(" TEXT ")))
         .collect();
-    assert_eq!(string_adds.len(), 11);
+    assert_eq!(string_adds.len(), 7);
+    for removed in [
+        "knowledge_series_id",
+        "version_no",
+        "previous_version_id",
+        "relation_type",
+        "related_memory_id",
+    ] {
+        assert!(
+            sql.iter().all(|statement| !statement.contains(removed)),
+            "bootstrap resurrected {removed}"
+        );
+    }
     assert!(string_adds
         .iter()
         .all(|s| s.contains(" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci ")));
@@ -426,4 +438,25 @@ async fn incremental_columns_on_imported_tables_precede_charset_conversion() {
         .cloned()
         .collect();
     assert_eq!(ddl, [convert("prompt_runs")]);
+}
+
+#[tokio::test]
+async fn two_layer_mysql_ddl_and_bootstrap_never_restore_removed_columns() {
+    let db = RecordingExecutor::new(Ok(0), None);
+    PromptMemoryMapper::bootstrap(&db).await.unwrap();
+    let ddl = db.statements.lock().unwrap()[0].0.clone();
+    let documented = include_str!("../../../../../docs/schema.mysql.sql");
+    for text in [&ddl, documented] {
+        for removed in [
+            "knowledge_series_id",
+            "version_no",
+            "previous_version_id",
+            "related_memory_id",
+            "relation_type",
+        ] {
+            assert!(!text.contains(removed), "removed column {removed}");
+        }
+        assert!(text.contains("revision_no") && text.contains("updated_at"));
+    }
+    assert!(!documented.contains("USE shrimp_memory;"));
 }

@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🦐 Shrimp Memory
+# 🦐 Shrimp Memory v1.0.0
 
 ### **Own Your Memory. Distill Your Daily Work into a Compounding Engineering Asset.**
 
@@ -14,9 +14,9 @@
 **简体中文** | [English](README_EN.md)
 
 [为什么做 Shrimp Memory](#-为什么做-shrimp-memory) ·
-[核心架构](#-核心架构演进树而非碎片笔记) ·
+[核心架构](#-核心架构两层解耦记忆) ·
 [30 秒启动](#-快速开始) ·
-[演进树控制台](#-可视化演进树控制台) ·
+[记忆控制台](#-可视化记忆控制台) ·
 [MCP 与自动采集](#-mcp-协议与自动采集-hook) ·
 [模型后端](#-模型后端配置)
 
@@ -30,45 +30,50 @@
 
 **Shrimp Memory** 是一个 **Local-first / Self-hosted** 的 Rust 工程时态记忆服务：
 
-- **日常干活即攒资产**：通过 Stop Hook 无感采集每一次 Codex / Antigravity 工程交互，后台静默提纯成可演进的**话题 → 知识系列（`v1 → v2 → v3`）→ 原始证据链**，不需要你刻意写文档或记笔记。
+- **日常干活即攒资产**：通过 Stop Hook 无感采集每一次 Codex / Antigravity 工程交互，后台静默提纯成可演进的**话题 → 完整知识卡片**，并保留原始证据关联，不需要你刻意写文档或记笔记。
 - **大模型是租来的算力，记忆树才是你带得走的资产**：所有原始对话、标签与知识演进树 **100% 落在你自己的本地单文件 SQLite 或自建 MySQL 中**。今天用 Codex、明天换 Claude / Gemini / 本地模型，新模型连上你的 `/mcp`，第一秒就继承你过去沉淀下来的全部工程上下文。
-- **拒绝“黑盒覆盖”，保留时间与冲突**：工程决策会随时间演化，也会在不同环境并存或冲突。Shrimp Memory 显式建模 `initial` / `version_update` / `parallel` / `conflict` 与可信度等级，并提供内置单二进制 Web 控制台，让 **Agent 通过 MCP 读写，人类通过演进树审阅与校准**。
+- **完整卡片原地演进**：同一知识点保留 ID，融合旧前提与新变化。revision_no 防止并发覆盖，metadata.history 保留最近 20 次完整旧快照，默认召回只使用当前正文。
 
 ---
 
-## 🌳 核心架构：演进树，而非碎片笔记
+## 🌳 核心架构：两层解耦记忆
 
 ```mermaid
 flowchart LR
-    A["AI Agent<br/>(Codex / Antigravity / Any MCP Client)"] -- "Stop Hook 无感落库<br/>POST /mcp" --> B["prompt_runs<br/>原始对话 · 工具轨迹 · 耗时"]
-    B -- "后台异步摘要与打标<br/>(共享限流 + 兜底任务)" --> C["prompt_run_tags<br/>意图 · 领域 · 阶段 · 决策状态"]
-    C -- "滑窗候选池自动归纳<br/>(版本守卫 + 零空烧去重)" --> D["Topic 话题<br/>↓<br/>Knowledge Series (v1 → v2 → v3 / parallel / conflict)<br/>↓<br/>Source Runs 多对多证据链"]
-    D -- "跨项目混合召回<br/>(SQL历史命中 + BM25 + 版本/可信度加权)" --> A
-    D <-- "可视化浏览 · 校准 · 合并话题<br/>Web Console (/ & /ui)" --> E["Developer<br/>人机共治"]
+    A[AI Agent] -->|Stop Hook / MCP| B[prompt_runs 原始证据]
+    B -->|摘要与分类| C[prompt_run_tags]
+    B --> D[完整 PromptMemory]
+    C -->|独立归纳：create / merge / update_memory| D
+    D -->|独立 Topic Worker| T[高层 Topic 目录]
+    T --> R[话题 → 完整卡片召回与控制台]
+    D --> R
+    R --> A
 ```
+
+**v1.0.0 的两条独立流水线**：第一条只从 runs + tags 提炼完整 `PromptMemory`，通过 `create` 新建、`merge` 追加证据、`update_memory` 沿用 ID 原地融合更新。`revision_no` 用于乐观锁，`metadata.history` 最多保留 20 份完整旧快照，默认召回使用当前正文。第二条由独立 [Topic Worker 提示词](prompts/prompt_memory_topic_refine.md) 对未归类的完整卡片提炼少量稳定的高层业务域，不修改正文、`updated_at` 或 `revision_no`。
+
+`PROMPT_MEMORY_EXTRACT_CONCURRENCY` 控制跨项目并发，同项目始终互斥；`PROMPT_MEMORY_TOPIC_JOB_ENABLED`、`PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS`、`PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE` 分别控制话题任务开关、间隔与批次。可选 `MCP_READ_ONLY=true` 仅开放查询工具并拒绝管理写入，后台 Worker 继续运行；接收 Hook 实时上报的生产服务保持 `false`。
 
 | 资产层级 | 保存的内容 | 解决什么问题 |
 | --- | --- | --- |
 | **Topic 话题** | 项目内按 `topic_key` 标识的模块、架构或长期议题 | 避免零散记忆无处归档，支持跨话题合并与归档追溯 |
-| **Knowledge Series 知识点** | 同一系列的 `v1 → v2 → v3` 演进，以及并列事实 `parallel` 与冲突 `conflict` | 既能立刻拿到最新结论，也能回溯“当初为什么这么改” |
+| **Memory 完整卡片** | 独立完整正文、rationale/remark/scope_key、revision_no 与 updated_at | 沿用 ID 原地更新，保存有限审计历史 |
 | **Source Runs 证据链** | 支撑知识点的原始请求、响应、一句话摘要、结果与标签（多对多关联） | 每条抽象结论都能一键钻取回真实代码现场与完整对话 |
 
-> **召回排序原则**：先通过参数化 SQL 历史关键词召回 + 近期窗口合并候选，再融合 BM25、标签命中与轻量语义相关性；命中的同系列记忆优先展示**最新激活版本**，并按 `线上已验证 > 本地已验证 > 已部署待验证 > 本地已实现 > 计划 / 未知` 梯度加权。
+> **召回排序原则**：参数化 SQL 关键词候选与近期更新窗口结合 BM25、标签和轻量语义相关性；过滤低相关尾部，按最佳命中记忆的分数排列话题。记忆排序仅使用语义相关度与 updated_at，不再使用环境、事实时间或验证状态加权。
 
 ---
 
-## 🖥️ 可视化演进树控制台
+## 🖥️ 可视化记忆控制台
 
-单个 Rust 二进制内置完整的 Web 演进树控制台（`/` 或 `/ui`），零前端构建依赖：按项目浏览全部话题与版本链、一键展开支撑每版结论的原始对话与标签、标记**线上已验证 / 弃用**、跨话题校准与合并。
-
-![Shrimp Memory 演进树控制台预览](docs/assets/console-preview.jpg)
+单个 Rust 二进制内置完整的 Web 知识卡片控制台（`/` 或 `/ui`），零前端构建依赖：按项目浏览高层话题与完整卡片，展开原始对话与标签，校准状态和备注，迁移卡片或合并话题。尚未归类的卡片在“待归类”中正常展示与召回。
 
 | JSON 接口 | 用途 |
 | --- | --- |
 | `GET /api/v1/projects` | 各项目的激活话题数、激活记忆数、总运行数与待提取运行数 |
-| `GET /api/v1/projects/{project}/tree?include_inactive=true&q=...` | 完整项目演进树；搜索命中某版本时自动保留整条版本链 |
+| `GET /api/v1/projects/{project}/tree?include_inactive=true&q=...` | 完整项目话题和记忆卡片，支持当前正文搜索 |
 | `GET /api/v1/runs/{run_id}` | 查看单条原始请求、响应、摘要与标签 |
-| `POST /api/v1/memories/{memory_id}/curate` | 校准单条记忆（状态、验证等级、适用环境、备注、迁移话题） |
+| `POST /api/v1/memories/{memory_id}/curate` | 校准单条记忆（状态、备注、迁移话题） |
 | `POST /api/v1/topics/merge` | 合并同项目多个话题及其全部关联记忆，归档来源并保留原因 |
 
 - **访问控制**：设置 `ADMIN_TOKEN` 后，JSON 写接口与两个 MCP 治理工具均要求 `Authorization: Bearer <token>` 或 `X-Admin-Token`（控制台右上角输入后保存在当前标签页 `sessionStorage`）。
@@ -90,7 +95,7 @@ cp .env.example .env
 cargo run -p shrimp-memory-rs
 ```
 
-- 打开演进树控制台：`http://127.0.0.1:7879/`
+- 打开记忆控制台：`http://127.0.0.1:7879/`
 - MCP 接入地址：`http://127.0.0.1:7879/mcp`
 - 数据默认落盘到 `~/.shrimp-memory/memory.db`（WAL 模式，自动创建目录与表结构；支持 `SQLITE_PATH` / `SQLITE_URL` 自定义路径，或 `:memory:` 临时运行）。
 - **向后兼容策略**：未显式设置 `STORAGE_BACKEND` 时，优先识别已有 `MYSQL_URL`，其次 `POSTGRES_URL`（驱动预留），两者均为空时自动启用本地 SQLite。
@@ -125,7 +130,7 @@ sh start.sh
 
 - 已有空库时服务启动自动建表并对齐 `utf8mb4_unicode_ci`（无物理外键，全由应用与索引维护）；如需手动初始化库表，直接执行统一脚本 [docs/schema.mysql.sql](docs/schema.mysql.sql)：
   ```bash
-  mysql --default-character-set=utf8mb4 -u your_mysql_user -p < docs/schema.mysql.sql
+  mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
 - 服务默认仅绑定 `127.0.0.1:7879`；需对外暴露时在 `server.env` 显式设 `SERVER_BIND_HOST=0.0.0.0`。
 
@@ -133,7 +138,7 @@ sh start.sh
 
 ## 🤖 模型后端配置
 
-摘要、打标签与记忆归纳共用同一个 LLM 后端及进程级限流（默认 `LLM_MAX_RPM=20`、`LLM_MAX_CONCURRENCY=1`，遇 429 自动全局冷却并交回持久化 job 延后重试）。
+摘要、打标签、记忆归纳与独立 Topic 提炼共用同一个 LLM 后端及进程级限流（默认 `LLM_MAX_RPM=20`、`LLM_MAX_CONCURRENCY=1`，遇 429 自动全局冷却并交回持久化 job 延后重试）。
 
 ### 默认：OpenAI 兼容 Chat Completions（推荐）
 
@@ -204,7 +209,7 @@ AIPING_LLM_TIMEOUT_SECONDS=360
 | `memory_record_prompt_run` | 记录一轮真实交互（同步落库，后台异步补写摘要与标签） |
 | `memory_get_current_project_context` | 汇总当前项目活跃记忆、近期运行与高频标签 |
 | `memory_find_similar_work` | 按 `query` 召回记忆与相似历史 run；**省略 `project` 即跨全部项目全历史检索** |
-| `memory_get_topic_knowledge` | 浏览话题与版本链，支持按 `topic_id` / `knowledge_series_id` / `topic_key` 下钻，**`project` 可选** |
+| `memory_get_topic_knowledge` | 浏览话题与完整知识卡片，支持按 `topic_id` / `topic_key` 下钻，**`project` 可选** |
 | `memory_summarize_project_activity` | 按主题簇与类型压缩输出近期项目活动摘要 |
 | `memory_get_ingest_health` | 检查近期 run 的摄入完整性、摘要/标签覆盖率与记忆绑定率 |
 | `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | 分页列出并查看原始执行记录与耗时详情 |
@@ -272,13 +277,12 @@ install -m 755 target/release/shrimp-memory-bin ~/.cargo/bin/shrimp-memory-bin
 ## 📁 仓库结构
 
 ```text
-shrimp-memory/
+shrimp-memory-rs/
 ├── server/                 # Rust 服务端（Salvo HTTP + MCP + Web 控制台 + SQLite/MySQL 存储与后台 Worker）
 ├── bin/                    # 客户端采集 CLI（Codex / Antigravity Stop Hook）
-├── prompts/                # MCP 协议说明书与摘要 / 提取 / 去重系统提示词
+├── prompts/                # MCP 协议说明书与摘要 / 提取 / 去重 / Topic 提炼系统提示词
 ├── docs/
-│   ├── schema.mysql.sql    # 完整 MySQL 8.x 建库与 8 表初始化 DDL
-│   └── assets/             # 文档预览图
+│   └── schema.mysql.sql    # 已选 MySQL 8.x 数据库的 8 表初始化 DDL
 ├── deploy/server/          # 独立外部 MySQL 生产部署配置与 Dockerfile
 ├── compose.yaml            # 根目录一键 Docker Compose (MySQL 8.4 + Server)
 └── LICENSE                 # MIT License

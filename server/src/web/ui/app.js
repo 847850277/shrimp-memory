@@ -1,12 +1,11 @@
 "use strict";
 
 (() => {
+  const apiBase = "/api/v1/";
+  const tokenKey = "shrimp-memory.admin-token";
   const byId = (id) => document.getElementById(id);
   const labels = {
     status: { active: "有效", deprecated: "已弃用", superseded: "已被替代", rejected: "已驳回", archived: "已归档" },
-    verification: { verified_production: "线上已验证", verified_local: "本地已验证", deployed_unverified: "已部署待验证", implemented_local: "本地已实现", planned: "计划中", unknown: "未确认" },
-    relation: { initial: "初版", version_update: "版本演进", parallel: "并列", conflict: "冲突" },
-    environment: { local: "本地", staging: "预发", production: "生产", ci: "CI", general: "通用", unknown: "未知" },
     outcome: { success: "成功", failed: "失败", failure: "失败", partial: "部分完成" },
   };
   const state = {
@@ -81,7 +80,7 @@
     }
     let response;
     try {
-      response = await fetch("/api/v1/" + path, options);
+      response = await fetch(apiBase + path, options);
     } catch (error) {
       if (error.name === "AbortError") throw error;
       throw new Error("服务连接失败，请检查连接后重试。");
@@ -175,7 +174,7 @@
       tree.replaceChildren(messageBox("暂无项目，记录首条运行后可在这里查看。"));
       return;
     }
-    tree.replaceChildren(messageBox("正在读取演进树…"));
+    tree.replaceChildren(messageBox("正在读取记忆卡片…"));
     const params = new URLSearchParams({
       include_inactive: String(byId("include-inactive").checked),
       q: byId("search").value.trim(),
@@ -183,9 +182,9 @@
     try {
       const result = await api("projects/" + encodeURIComponent(state.project) + "/tree?" + params, { signal: controller.signal });
       if (controller.signal.aborted) return;
-      if (!Array.isArray(result?.topics)) throw new Error("演进树响应格式有误");
+      if (!Array.isArray(result?.topics)) throw new Error("记忆卡片响应格式有误");
       state.topics = result.topics;
-      for (const topic of state.topics) if (topic.topic_key) state.catalog.set(topic.topic_key, topic);
+      for (const topic of state.topics) if (topic.topic_key && !topic.metadata?.virtual) state.catalog.set(topic.topic_key, topic);
       updateTopicOptions();
       renderTree();
     } catch (error) {
@@ -233,7 +232,7 @@
     const head = element("div", "topic-head");
     const check = element("input", "topic-select");
     check.type = "checkbox";
-    check.disabled = !topic.topic_key || topic.status === "archived";
+    check.disabled = !topic.topic_key || topic.status === "archived" || Boolean(topic.metadata?.virtual);
     check.checked = state.selected.has(topic.topic_key);
     check.setAttribute("aria-label", "选择话题 " + (topic.title || topic.topic_key || ""));
     card.classList.toggle("is-selected", check.checked);
@@ -246,11 +245,11 @@
     const heading = element("h3", "topic-title");
     const toggle = button("", () => setOpen(toggle.getAttribute("aria-expanded") !== "true"), "topic-toggle");
     const text = element("span", "topic-label");
-    text.append(element("span", "topic-name", topic.title || topic.topic_key || "未归属话题"));
-    if (topic.topic_key && topic.topic_key !== topic.title) text.append(element("span", "topic-key", topic.topic_key));
+    text.append(element("span", "topic-name", topic.title || topic.topic_key || "待归类"));
+    if (!topic.metadata?.virtual && topic.topic_key && topic.topic_key !== topic.title) text.append(element("span", "topic-key", topic.topic_key));
     toggle.append(text);
     if (topic.status && topic.status !== "active") toggle.append(chip(label("status", topic.status), "amber"));
-    toggle.append(element("span", "topic-total", topic.series.length + " 个系列"), element("span", "chevron"));
+    toggle.append(element("span", "topic-total", topic.memories.length + " 条记忆"), element("span", "chevron"));
     heading.append(toggle);
     head.append(check, heading);
     const body = element("div", "topic-body");
@@ -266,62 +265,33 @@
       if (!open || populated) return;
       populated = true;
       if (topic.description) body.append(element("p", "topic-description", topic.description));
-      if (!topic.series.length) body.append(element("p", "hint", "该话题在当前视图中没有记忆。"));
-      for (const series of topic.series) body.append(seriesBlock(series, topic));
+      if (!topic.memories.length) body.append(element("p", "hint", "该话题在当前视图中没有记忆。"));
+      for (const memory of topic.memories) body.append(memoryCard(memory, topic));
     }
     setOpen(state.expanded.get(topicId) ?? first);
     card.append(head, body);
     return card;
   }
 
-  function seriesBlock(series, topic) {
-    const block = element("section", "series");
-    const heading = element("div", "series-head");
-    heading.append(element("h4", "", "知识系列"));
-    const id = element("span", "series-id", shortId(series.knowledge_series_id));
-    id.title = series.knowledge_series_id || "";
-    heading.append(id);
-    block.append(heading);
-    const timeline = element("ol", "versions");
-    const versions = [...series.versions].sort((a, b) => a.version_no - b.version_no || String(a.created_at).localeCompare(String(b.created_at)) || String(a.id).localeCompare(String(b.id)));
-    for (const memory of versions) timeline.append(versionCard(memory, topic));
-    block.append(timeline);
-    return block;
-  }
-
-  function versionCard(memory, topic) {
-    const row = element("li", "version");
-    const version = element("span", "version-no", "v" + memory.version_no);
+  function memoryCard(memory, topic) {
+    const row = element("article", "memory");
     const card = element("div", "version-card");
     card.append(element("p", "version-title", memory.title || "未命名记忆"));
     const chips = element("div", "chips");
-    const relation = memory.relation_type;
-    const verification = memory.verification_status || "unknown";
-    const relationTone = relation === "conflict" ? "red" : relation === "parallel" ? "violet" : relation === "version_update" ? "blue" : "";
-    const verificationTone = verification === "verified_production" ? "good" : verification === "verified_local" ? "blue" : verification === "deployed_unverified" ? "amber" : "";
-    chips.append(chip(label("relation", relation), relationTone), chip(label("verification", verification), verificationTone));
-    if (memory.environment) chips.append(chip(label("environment", memory.environment)));
     if (memory.status && memory.status !== "active") chips.append(chip(label("status", memory.status), "amber"));
-    card.append(chips);
+    if (chips.childNodes.length) card.append(chips);
     if (memory.prompt) card.append(element("p", "version-content", memory.prompt));
     const meta = element("div", "version-meta");
-    if (memory.created_at) meta.append(element("time", "", dateText(memory.created_at)));
-    for (const [key, title] of [["previous_version_id", "前一版本"], ["related_memory_id", "关联记忆"], ["superseded_by", "替代记忆"]]) {
-      if (memory[key]) {
-        const link = element("span", "", title + " " + shortId(memory[key]));
-        link.title = memory[key];
-        meta.append(link);
-      }
-    }
+    if (memory.updated_at) meta.append(element("time", "", "更新于 " + dateText(memory.updated_at)));
     if (meta.childNodes.length) card.append(meta);
     if (memory.remark) card.append(element("p", "remark", "备注　" + memory.remark));
     const actions = element("div", "version-actions");
     actions.append(button("校准 / 移动话题", () => openCurate(memory, topic), "mini-button"));
-    if (verification !== "verified_production") actions.append(button("标为线上已验证", () => quickCurate(memory.id, { verification_status: "verified_production" }), "mini-button"));
     const active = memory.status === "active";
     actions.append(button(active ? "弃用" : "恢复有效", () => quickCurate(memory.id, { status: active ? "deprecated" : "active" }), "mini-button"));
-    card.append(actions, evidenceList(memory));
-    row.append(version, card);
+    card.append(actions);
+    card.append(evidenceList(memory));
+    row.append(card);
     return row;
   }
 
@@ -420,13 +390,12 @@
     state.editing = { memory, topic };
     curateForm.reset();
     const values = {
-      status: memory.status, verification_status: memory.verification_status || "unknown",
-      environment: memory.environment, remark: memory.remark, superseded_by: memory.superseded_by,
-      topic_key: topic.topic_key,
+      status: memory.status, remark: memory.remark, superseded_by: memory.superseded_by,
+      topic_key: topic.metadata?.virtual ? "" : topic.topic_key,
     };
     for (const [name, value] of Object.entries(values)) formField(curateForm, name).value = value || "";
     showReplacementField();
-    byId("curate-context").textContent = (memory.title || "记忆") + " · v" + memory.version_no;
+    byId("curate-context").textContent = (memory.title || "记忆");
     showFormError("curate-error");
     byId("curate-dialog").showModal();
   }
@@ -470,8 +439,8 @@
     const { memory, topic } = state.editing;
     const values = new FormData(curateForm);
     const patch = {};
-    for (const name of ["status", "verification_status", "environment", "remark"]) {
-      const previous = memory[name] ?? (name === "verification_status" ? "unknown" : "");
+    for (const name of ["status", "remark"]) {
+      const previous = memory[name] ?? "";
       const value = values.get(name) ?? "";
       if (value !== previous) patch[name] = value;
     }
@@ -532,10 +501,10 @@
   }
 
   // Restricted browser storage may be unavailable; the in-page input still works.
-  try { token.value = sessionStorage.getItem("shrimp-memory.admin-token") || ""; } catch {}
+  try { token.value = sessionStorage.getItem(tokenKey) || ""; } catch {}
   token.addEventListener("input", () => {
     try {
-      const key = "shrimp-memory.admin-token";
+      const key = tokenKey;
       if (token.value) sessionStorage.setItem(key, token.value);
       else sessionStorage.removeItem(key);
     } catch {}

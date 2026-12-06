@@ -70,8 +70,17 @@ async fn guard_write(
     res: &mut Response,
     ctrl: &mut FlowCtrl,
 ) {
-    if !matches!(*req.method(), Method::GET | Method::HEAD | Method::OPTIONS) {
+    if !matches!(*req.method(), Method::GET | Method::HEAD) {
         match app_state(depot) {
+            Ok(state) if state.config.mcp_read_only => {
+                ApiError(
+                    StatusCode::FORBIDDEN,
+                    "MCP_READ_ONLY=true: management writes are disabled".into(),
+                )
+                .render(res);
+                ctrl.skip_rest();
+                return;
+            }
             Ok(state) if admin_authorized(req, state.config.admin_token.as_deref()) => {}
             Ok(_) => {
                 ApiError(StatusCode::UNAUTHORIZED, "管理口令无效".into()).render(res);

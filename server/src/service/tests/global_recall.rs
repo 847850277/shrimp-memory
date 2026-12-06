@@ -11,8 +11,7 @@ fn global_fixture() -> Arc<RecordingTimelineStore> {
         .find(|m| m.id == uid(5))
         .unwrap();
     other.prompt = "quartzsocket".into();
-    other.knowledge_series_id = Some(uid(1));
-    other.version_no = 7;
+    other.revision_no = 7;
     state.saved_prompt_runs[0].request_text = "quartzsocket latency".into();
     let mut run = state.saved_prompt_runs[0].clone();
     run.id = uid(30);
@@ -28,7 +27,6 @@ fn global_fixture() -> Arc<RecordingTimelineStore> {
     // A legacy memory can have neither a project nor a catalog topic/series.
     let mut legacy = sample_prompt_memory(uid(40), "old/notes", "quartzsocket", "个人记录");
     legacy.project = None;
-    legacy.knowledge_series_id = None;
     legacy.metadata = json!({"topic_key": "Transport"});
     state.saved_prompt_memories.push(legacy);
     drop(state);
@@ -48,109 +46,37 @@ async fn call(
 }
 
 #[tokio::test]
-async fn default_recall_finds_half_year_old_versions_without_extending_the_run_window() {
-    let store = Arc::new(RecordingTimelineStore::default());
-    let project = "demo-notes-app";
-    let old = Utc::now() - ChronoDuration::days(180);
+async fn topic_groups_keep_the_best_memory_first_and_drop_unrelated_tail_cards() {
+    let store = fixture();
     {
         let mut s = store.state.lock().unwrap();
-        let mut v1 = sample_prompt_memory(uid(1), "investing/principles", "长期主义", "持有准则");
-        v1.created_at = old;
-        v1.project = Some(project.into());
-        let mut v2 = v1.clone();
-        v2.id = uid(2);
-        v2.title = "决策记录".into();
-        v2.prompt = "长期主义".into();
-        v2.version_no = 2;
-        v2.previous_version_id = Some(v1.id);
-        v2.relation_type = "version_update".into();
-        v2.verification_status = "verified_production".into();
-        v2.created_at = old + ChronoDuration::days(1);
-        let mut deprecated = v2.clone();
-        deprecated.id = uid(3);
-        deprecated.status = "deprecated".into();
-        deprecated.version_no = 9;
-        s.saved_prompt_memories.extend([v1, v2, deprecated]);
-
-        let mut old_run = serde_json::from_value::<crate::api::CreatePromptRunRequest>(json!({
-            "id":uid(10),"project":project,"source":"test","request_text":"长期主义"
-        }))
-        .unwrap()
-        .into_domain();
-        old_run.created_at = old;
-        s.saved_prompt_runs.push(old_run.clone());
-        for n in 0..50 {
-            let owner = if n % 2 == 0 { "attack" } else { project };
-            let mut m = sample_prompt_memory(
-                uid(100 + n),
-                "network/cache",
-                "Flush queue",
-                "drain buffers",
-            );
-            m.created_at = old + ChronoDuration::days(100 + n as i64);
-            m.project = Some(owner.into());
-            if n == 0 {
-                m.knowledge_series_id = Some(uid(1));
-                m.version_no = 12; // Imported series ID reused by a different project.
-            } else if n == 49 {
-                m.remark = Some("长期主义".into()); // Present in both candidate windows.
+        for m in &mut s.saved_prompt_memories {
+            if m.id == uid(1) {
+                m.updated_at = Utc::now() - ChronoDuration::days(300);
+                m.verification_status = "unknown".into();
+            } else if m.id == uid(3) {
+                m.prompt = "quartzsocket".into();
+                m.updated_at = Utc::now();
+            } else if m.id == uid(4) {
+                m.status = "active".into();
+                m.invalid_at = None;
+                m.prompt = "bananas orchard harvest".into();
+                m.updated_at = Utc::now();
             }
-            let mut run = old_run.clone();
-            run.id = uid(200 + n);
-            run.request_text = "Flush queue".into();
-            run.project = m.project.clone();
-            run.created_at = m.created_at;
-            s.saved_prompt_runs.push(run);
-            s.saved_prompt_memories.push(m);
         }
     }
-    let tool = "memory_find_similar_work";
-    for args in [
-        json!({"query":"长期主义"}),
-        json!({"query":"长期主义","project":project}),
-    ] {
-        let response = call(&store, tool, args).await;
-        assert_eq!(response["analyzed_prompt_memory_count"], 22);
-        assert_eq!(response["analyzed_run_count"], 20);
-        assert!(response["similar_runs"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|r| r["prompt_run"]["id"] != json!(uid(10))));
-        let hits = response["similar_prompt_memories"].as_array().unwrap();
-        assert_eq!(hits.len(), 3);
-        let latest = &hits[0];
-        assert_eq!(latest["prompt_memory"]["id"], json!(uid(2)));
-        assert_eq!(latest["prompt_memory"]["project"], project);
-        assert!(latest["match_reasons"].to_string().contains("最新版本 v2"));
-        assert!(latest["match_reasons"]
-            .to_string()
-            .contains("已通过线上验证"));
-        for signal in ["bm25_score", "vector_score", "rrf_score"] {
-            assert!(
-                latest["hybrid_scores"][signal].as_f64().unwrap() > 0.0,
-                "{signal}"
-            );
-        }
-        assert!(response["matched_topics"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .flat_map(|t| t["knowledge_series"].as_array().unwrap())
-            .any(|s| s["knowledge_series_id"] == json!(uid(1)) && s["latest_version_no"] == 2));
-    }
-    // v2 is outside both windows for this query, but v1 still sees the true active head.
-    let historical = call(&store, tool, json!({"query":"持有准则"})).await;
-    let v1 = &historical["similar_prompt_memories"][0];
-    assert_eq!(v1["prompt_memory"]["id"], json!(uid(1)));
-    assert!(v1["match_reasons"].to_string().contains("同系列已有 v2"));
-    let other = call(
+    let result = call(
         &store,
-        tool,
-        json!({"query":"长期主义", "project":"attack"}),
-    )
-    .await;
-    assert_eq!(other["similar_prompt_memories"], json!([]));
+        "memory_find_similar_work",
+        json!({"project":PROJECT,"query":"quartzsocket latency","result_limit":10}),
+    ).await;
+    let topics = result["matched_topics"].as_array().unwrap();
+    assert_eq!(topics[0]["topic_key"], "transport");
+    assert_eq!(topics[0]["memories"][0]["id"], json!(uid(1)));
+    assert_eq!(result["similar_prompt_memories"][0]["prompt_memory"]["id"], json!(uid(1)));
+    assert!(!result["similar_prompt_memories"].as_array().unwrap().iter()
+        .any(|m| m["prompt_memory"]["id"] == json!(uid(4))));
+    assert_eq!(topics[1]["topic_key"], "client");
 }
 
 #[tokio::test]
@@ -189,7 +115,7 @@ async fn history_budget_keeps_exact_topic_matches_ahead_of_newer_partial_matches
         })
         .await
         .unwrap();
-    let ids: HashSet<_> = rows.iter().map(|(m, _)| m.id).collect();
+    let ids: HashSet<_> = rows.iter().map(|m| m.id).collect();
     assert_eq!(rows.len(), 101); // 100 history hits and one recent nonmatch.
     assert_eq!(ids.len(), rows.len());
     assert!(ids.contains(&uid(1)) && ids.contains(&uid(2)) && ids.contains(&uid(224)));
@@ -224,16 +150,12 @@ async fn similarity_search_honors_scope_and_ranks_each_projects_active_versions(
                 .unwrap()
         };
         assert_eq!(hits.len(), 4); // The unrelated, highly verified memory is excluded.
-        assert!(pos(2) < pos(1));
-        assert!(hits[pos(2)]["match_reasons"]
-            .to_string()
-            .contains("最新版本 v2"));
-        assert!(hits[pos(2)]["match_reasons"]
+        assert!(pos(1) < pos(2)); // Full literal relevance outranks a weaker partial match.
+        assert!(!hits[pos(2)]["match_reasons"].to_string().contains("版本"));
+        assert!(!hits[pos(2)]["match_reasons"]
             .to_string()
             .contains("线上验证"));
-        assert!(hits[pos(5)]["match_reasons"]
-            .to_string()
-            .contains("最新版本 v7"));
+        assert!(!hits[pos(5)]["match_reasons"].to_string().contains("版本"));
         for (n, owner, sources) in [
             (1, json!(PROJECT), json!([uid(10)])),
             (2, json!(PROJECT), json!([uid(10)])),
@@ -258,7 +180,7 @@ async fn similarity_search_honors_scope_and_ranks_each_projects_active_versions(
                 .iter()
                 .filter(|t| t["topic_key"] == "transport")
                 .count(),
-            3
+            2
         );
     }
     for (owner, count) in [(PROJECT, 2), ("other", 1)] {
@@ -292,8 +214,15 @@ async fn topic_drilldown_resolves_keys_ids_legacy_roots_and_sources_across_proje
     assert_eq!(by_key["topic_count"], 3);
     assert_eq!(by_key["project"], json!(null));
     for topic in by_key["topics"].as_array().unwrap() {
-        assert_eq!(topic["topic_key"], "transport");
-        let versions = topic["knowledge_series"][0]["versions"].as_array().unwrap();
+        assert_eq!(
+            topic["topic_key"],
+            if topic["project"].is_null() {
+                "unclassified"
+            } else {
+                "transport"
+            }
+        );
+        let versions = topic["memories"].as_array().unwrap();
         assert!(versions
             .iter()
             .all(|m| m.get("project") == topic.get("project")));
@@ -318,41 +247,17 @@ async fn topic_drilldown_resolves_keys_ids_legacy_roots_and_sources_across_proje
     assert_eq!(wrong_project["topic_count"], 0);
     assert_eq!(wrong_project["source_runs"], json!([]));
 
-    let series = call(&store, tool, json!({"knowledge_series_id":uid(1)})).await;
-    assert_eq!(series["topic_count"], 2);
-    assert_eq!(series["knowledge_count"], 3);
-    let legacy = call(
+    let history = call(
         &store,
         tool,
-        json!({"knowledge_series_id":uid(40),"project":" "}),
+        json!({"project":PROJECT,"topic_key":"client","include_inactive":true}),
     )
     .await;
-    assert_eq!(legacy["knowledge_count"], 1);
-    assert_eq!(legacy["topics"][0].get("project"), Some(&json!(null)));
-    assert_eq!(legacy["topics"][0]["topic_key"], "transport");
-
-    {
-        let mut state = store.state.lock().unwrap();
-        state
-            .saved_prompt_memories
-            .iter_mut()
-            .find(|m| m.id == uid(4))
-            .unwrap()
-            .created_at = Utc::now() + ChronoDuration::days(1);
-    }
-    let browse = call(&store, tool, json!({"limit":1})).await;
-    assert_eq!(browse["knowledge_count"], 1);
-    assert_eq!(browse["topic_count"], 1);
-    assert_eq!(browse["source_runs"], json!([]));
-    assert_eq!(
-        browse["topics"][0]["knowledge_series"][0]["versions"][0]["status"],
-        "active"
-    );
-    let history = call(&store, tool, json!({"limit":1,"include_inactive":true})).await;
-    assert_eq!(
-        history["topics"][0]["knowledge_series"][0]["versions"][0]["id"],
-        json!(uid(4))
-    );
+    assert!(history["topics"][0]["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|m| m["id"] == json!(uid(4))));
 }
 
 #[tokio::test]

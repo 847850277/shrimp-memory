@@ -1,19 +1,15 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use serde_json::json;
-use uuid::Uuid;
 
-use crate::domain::{MemoryTopic, PromptMemory, PromptMemoryCandidate, PromptRun, PromptRunTag};
+use crate::domain::{PromptMemory, PromptMemoryCandidate, PromptRun, PromptRunTag};
 
 use super::text::compact_text;
 
-const STAGE_ONE_TOPIC_LIMIT: usize = 200;
-
-/// 构造候选抽取输入：提供摘要卡片、结构化标签、执行结果、请求限定片段及项目已有话题清单。
+/// v1.0.0 摘要卡片选池：不暴露原始对话或额外限定字段。
 pub(super) fn build_pool_user_prompt(
     prompt_runs: &[PromptRun],
-    prompt_run_tags: &[PromptRunTag],
-    existing_topics: &[MemoryTopic],
+    _prompt_run_tags: &[PromptRunTag],
     min_selected_runs: usize,
     max_selected_runs: usize,
 ) -> String {
@@ -22,57 +18,6 @@ pub(super) fn build_pool_user_prompt(
         .filter_map(|run| run.project.as_deref())
         .collect::<HashSet<_>>();
     let projects = projects.into_iter().collect::<Vec<_>>();
-    let run_ids = prompt_runs.iter().map(|run| run.id).collect::<HashSet<_>>();
-    let window_text = prompt_runs
-        .iter()
-        .flat_map(|run| {
-            [
-                digest_summary_for_run(run).unwrap_or_default(),
-                compact_request_excerpt(&run.request_text).unwrap_or_default(),
-            ]
-        })
-        .chain(
-            prompt_run_tags
-                .iter()
-                .filter(|tag| tag.status == "active" && run_ids.contains(&tag.prompt_run_id))
-                .map(|tag| {
-                    format!(
-                        "{} {}",
-                        tag.tag_value,
-                        tag.label.as_deref().unwrap_or_default()
-                    )
-                }),
-        )
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut ranked_topics = existing_topics
-        .iter()
-        .filter(|topic| topic.status == "active" && projects.contains(&topic.project.as_str()))
-        .map(|topic| {
-            let score = [
-                &topic.topic_key,
-                &topic.title,
-                topic.description.as_deref().unwrap_or_default(),
-            ]
-            .iter()
-            .map(|text| super::super::text_similarity(text, &window_text))
-            .fold(0.0_f32, f32::max);
-            (score, topic)
-        })
-        .collect::<Vec<_>>();
-    // Stable ties preserve the store's most-recently-updated ordering.
-    ranked_topics.sort_by(|left, right| right.0.total_cmp(&left.0));
-    let topic_cards = ranked_topics
-        .into_iter()
-        .take(STAGE_ONE_TOPIC_LIMIT)
-        .map(|(_, topic)| {
-            json!({
-                "topic_key": topic.topic_key.as_str(),
-                "title": compact_text(&topic.title, 60),
-                "description": topic.description.as_deref().map(|value| compact_text(value, 80)),
-            })
-        })
-        .collect::<Vec<_>>();
     json!({
         "task": "extract_prompt_memory_candidate_from_pool",
         "project": projects.first().copied(),
@@ -85,36 +30,30 @@ pub(super) fn build_pool_user_prompt(
             "skip_allowed": true,
             "target_table": "prompt_memories",
             "write_status": "active",
-            "scope_key_max_chars": super::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS,
-            "preserve_environment_and_verification_qualifiers": true
+            "scope_key_max_chars": super::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS
         },
-        "existing_topics": topic_cards,
-        "digest_cards": digest_cards_for_prompt_runs(prompt_runs, prompt_run_tags),
+        "digest_cards": digest_cards_for_prompt_runs(prompt_runs),
     })
     .to_string()
 }
 
-/// 构造知识治理输入，包含完整正文、话题、版本、环境、事实时间与验证状态。
+/// 构造简洁知识卡片治理输入，保留完整正文和并发修订号。
 pub(super) fn build_dedup_user_prompt(
     candidate: &PromptMemoryCandidate,
     existing_prompt_memories: &[PromptMemory],
-    topics_by_id: &HashMap<Uuid, MemoryTopic>,
 ) -> String {
     json!({
         "task": "govern_prompt_memory_candidate",
         "candidate_prompt_memory": prompt_memory_candidate_card(candidate),
         "similar_existing_prompt_memories": existing_prompt_memory_cards(
             existing_prompt_memories,
-            topics_by_id,
         ),
-        "allowed_decisions": ["merge", "new_version", "parallel", "new_topic", "conflict", "reject"],
+        "allowed_decisions": ["update_memory", "merge", "create", "reject"],
         "decision_rules": {
-            "merge": "同一具体事实、同一配置值与同一环境再次确认，无新增或变化事实；只追加来源不改旧正文。",
-            "new_version": "同一话题、同一配置项/对象、同一环境的事实明确变化或补充关键结论；生成新版本并保留旧版本正文。",
-            "parallel": "仅限同一技术话题下可以同时成立的不同环境、阶段或并列子点。",
-            "new_topic": "候选属于项目中的另一个独立技术话题或不同功能模块，与输入的已有知识点均不属同一话题时必须选择。",
-            "conflict": "针对同一对象与环境表述矛盾，或证据不足以判断谁生效；保留双方及来源，交由召回方大模型判断。",
-            "reject": "纯临时噪声或无工程留存价值。"
+            "update_memory": "同项目的同一功能、模块或机制有演进、调参、替换、验证推进或细节补充时优先原地更新。返回融合仍有效背景、路径、参数、步骤与新变化的完整卡片；被替代旧方案用一句话交代。",
+            "merge": "同项目的旧卡片已完整覆盖全部事实，仅追加重复确认证据。",
+            "create": "仅无对应旧卡片、完全独立子问题或互不替代的不同环境方案长期并存时新建，reason 说明具体独立边界。更具体或更新的同一机制应 update_memory。",
+            "reject": "临时噪声或无长期价值。"
         },
     })
     .to_string()
@@ -156,36 +95,21 @@ pub(super) fn build_lifecycle_user_prompt(
 
 pub(super) fn existing_prompt_memory_cards(
     prompt_memories: &[PromptMemory],
-    topics_by_id: &HashMap<Uuid, MemoryTopic>,
 ) -> Vec<serde_json::Value> {
     prompt_memories
         .iter()
         .map(|prompt_memory| {
-            let identity = super::super::topic_identity::memory_topic_identity(prompt_memory, topics_by_id);
-            let topic = match identity {
-                Some(super::super::topic_identity::TopicIdentity::Persisted(id)) => topics_by_id.get(&id),
-                _ => None,
-            };
-            let key = topic.map(|t| t.topic_key.clone()).unwrap_or_else(|| crate::domain::fallback_topic_key(
-                prompt_memory.metadata.get("topic_key").and_then(|v| v.as_str()), &prompt_memory.scope_key));
             json!({
                 "id": prompt_memory.id,
-                "topic_id": prompt_memory.topic_id,
-                "topic_key": key,
-                "topic_title": topic.map(|t| t.title.as_str()),
-                "knowledge_series_id": prompt_memory.knowledge_series_id,
-                "version_no": prompt_memory.version_no,
-                "relation_type": prompt_memory.relation_type.as_str(),
-                "environment": prompt_memory.environment.as_deref(),
-                "fact_time": prompt_memory.fact_time.map(|dt| dt.to_rfc3339()),
-                "verification_status": prompt_memory.verification_status.as_str(),
                 "scope_key": prompt_memory.scope_key.as_str(),
                 "status": prompt_memory.status.as_str(),
                 "created_at": prompt_memory.created_at.to_rfc3339(),
+                "updated_at": prompt_memory.updated_at.to_rfc3339(),
+                "revision_no": prompt_memory.revision_no,
                 "title": prompt_memory.title.as_str(),
-                "prompt": compact_text(&prompt_memory.prompt, 1_200),
-                "rationale": prompt_memory.rationale.as_deref().map(|value| compact_text(value, 240)),
-                "remark": prompt_memory.remark.as_deref().map(|value| compact_text(value, 180)),
+                "prompt": prompt_memory.prompt.as_str(),
+                "rationale": prompt_memory.rationale.as_deref(),
+                "remark": prompt_memory.remark.as_deref(),
             })
         })
         .collect()
@@ -193,18 +117,12 @@ pub(super) fn existing_prompt_memory_cards(
 
 fn prompt_memory_candidate_card(candidate: &PromptMemoryCandidate) -> serde_json::Value {
     json!({
-        "id": candidate.id,
-        "topic_key": candidate.topic_key.as_deref(),
-        "topic_title": candidate.topic_title.as_deref(),
         "scope_key": candidate.scope_key.as_str(),
         "project": candidate.project.as_deref(),
         "title": candidate.title.as_str(),
-        "prompt": compact_text(&candidate.prompt, 1_200),
-        "rationale": candidate.rationale.as_deref().map(|value| compact_text(value, 240)),
-        "remark": candidate.remark.as_deref().map(|value| compact_text(value, 180)),
-        "environment": candidate.environment.as_deref(),
-        "fact_time": candidate.fact_time.map(|dt| dt.to_rfc3339()),
-        "verification_status": candidate.verification_status.as_str(),
+        "prompt": candidate.prompt.as_str(),
+        "rationale": candidate.rationale.as_deref(),
+        "remark": candidate.remark.as_deref(),
         "source_prompt_run_count": candidate.source_prompt_run_ids.len(),
         "source_prompt_run_tag_count": candidate.source_prompt_run_tag_ids.len(),
         "confidence": candidate.confidence,
@@ -225,66 +143,29 @@ fn prompt_memory_lifecycle_card(prompt_memory: &PromptMemory) -> serde_json::Val
         "project": prompt_memory.project.as_deref(),
         "status": prompt_memory.status.as_str(),
         "created_at": prompt_memory.created_at.to_rfc3339(),
+                "updated_at": prompt_memory.updated_at.to_rfc3339(),
+                "revision_no": prompt_memory.revision_no,
         "title": prompt_memory.title.as_str(),
         "prompt": compact_text(&prompt_memory.prompt, 700),
         "rationale": prompt_memory.rationale.as_deref().map(|value| compact_text(value, 260)),
-        "remark": prompt_memory.remark.as_deref().map(|value| compact_text(value, 180)),
+        "remark": prompt_memory.remark.as_deref(),
     })
 }
 
-fn digest_cards_for_prompt_runs(
-    prompt_runs: &[PromptRun],
-    prompt_run_tags: &[PromptRunTag],
-) -> Vec<serde_json::Value> {
-    let mut tags_by_run: HashMap<Uuid, Vec<String>> = HashMap::new();
-    for tag in prompt_run_tags {
-        if tag.status != "active" {
-            continue;
-        }
-        let label = tag
-            .label
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .unwrap_or(tag.tag_value.as_str());
-        let formatted = format!("{}={}", tag.tag_type, label);
-        let entry = tags_by_run.entry(tag.prompt_run_id).or_default();
-        if entry.len() < 8 && !entry.contains(&formatted) {
-            entry.push(formatted);
-        }
-    }
-
+fn digest_cards_for_prompt_runs(prompt_runs: &[PromptRun]) -> Vec<serde_json::Value> {
     prompt_runs
         .iter()
         .enumerate()
         .map(|(index, run)| {
             let one_line_summary = digest_summary_for_run(run);
-            let request_excerpt = compact_request_excerpt(&run.request_text);
-            let tags = tags_by_run.remove(&run.id).unwrap_or_default();
             // card_id 只在本次 LLM 调用内有效，后续由服务端映射回 prompt_run_id。
             json!({
                 "card_id": index + 1,
                 "created_at": run.created_at.to_rfc3339(),
                 "one_line_summary": one_line_summary,
-                "outcome": run.outcome.as_deref(),
-                "tags": tags,
-                "request_excerpt": request_excerpt,
             })
         })
         .collect()
-}
-
-fn compact_request_excerpt(request_text: &str) -> Option<String> {
-    let trimmed = request_text.trim();
-    if trimmed.is_empty() || trimmed.contains("[missing captured user request]") {
-        return None;
-    }
-    let excerpt = compact_text(trimmed, 120);
-    if excerpt.is_empty() {
-        None
-    } else {
-        Some(excerpt)
-    }
 }
 
 fn digest_summary_for_run(run: &PromptRun) -> Option<String> {

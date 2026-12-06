@@ -67,7 +67,7 @@ async fn bootstrap_pragmas_indexes_utc_decimal_and_persistence() -> Result<()> {
             let constraints:i64=db.query_row("SELECT count(*) FROM sqlite_schema s,pragma_foreign_key_list(s.name)
                     WHERE s.type='table'",[],|r|r.get(0))?;
             assert_eq!(constraints,0);
-            for name in ["uk_prompt_memory_sources_memory_run","uk_memory_topics_project_key","idx_prompt_memories_series_version",
+            for name in ["uk_prompt_memory_sources_memory_run","uk_memory_topics_project_key","idx_prompt_memories_project_topic_updated",
                          "idx_prompt_runs_project_extracted_created_at","idx_prompt_run_digest_jobs_status_retry"] {
                 assert!(db.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='index' AND name=?)",[name],|r|r.get::<_,bool>(0))?);
             }
@@ -380,11 +380,7 @@ fn memory(n: u128, project: &str, topic: Option<Uuid>) -> PromptMemory {
         title: "flush".into(),
         prompt: "flush".into(),
         topic_id: topic,
-        knowledge_series_id: None,
-        version_no: 1,
-        previous_version_id: None,
-        relation_type: "initial".into(),
-        related_memory_id: None,
+        revision_no: 1,
         environment: None,
         fact_time: None,
         verification_status: "unknown".into(),
@@ -395,6 +391,7 @@ fn memory(n: u128, project: &str, topic: Option<Uuid>) -> PromptMemory {
         superseded_by: None,
         metadata: json!({}),
         created_at: at() + Delta::seconds(n as i64),
+        updated_at: at() + Delta::seconds(n as i64),
     }
 }
 
@@ -440,15 +437,12 @@ async fn history_budget_prioritizes_whole_phrases_and_treats_like_metacharacters
     };
     let ranked = store.fetch(q.clone()).await?;
     assert_eq!(ranked.len(), 101); // 100 history matches and one distinct recent nonmatch.
-    assert!(ranked.iter().any(|(m, _)| m.id == original.id));
-    assert!(!ranked.iter().any(|(m, _)| m.id == wrong_project.id));
+    assert!(ranked.iter().any(|m| m.id == original.id));
+    assert!(!ranked.iter().any(|m| m.id == wrong_project.id));
     q.search_terms = vec![r"95%_\ '".into()];
     let literal = store.fetch(q).await?;
     assert_eq!(
-        literal
-            .iter()
-            .map(|(m, _)| m.id.as_u128())
-            .collect::<Vec<_>>(),
+        literal.iter().map(|m| m.id.as_u128()).collect::<Vec<_>>(),
         [134, 1]
     );
     Ok(())
@@ -479,7 +473,6 @@ async fn topic_key_filters_legacy_and_registered_memory_before_applying_limit() 
         id: None,
         topic_key: Some("raw".into()),
         topic_id: None,
-        knowledge_series_id: None,
         scope_key: None,
         project: Some("local".into()),
         status: None,
@@ -653,5 +646,46 @@ async fn eligible_project_rotation_requires_active_tags_and_obeys_minimum_offset
             .await?,
         ["beta"]
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn memory_schema_contains_only_the_two_layer_card_columns() -> Result<()> {
+    let db = SqliteStore::open(":memory:").await?;
+    db.bootstrap().await?;
+    db.bootstrap().await?;
+    let actual = db
+        .run(|conn| {
+            let mut stmt = conn.prepare("PRAGMA table_info(prompt_memories)")?;
+            let names = stmt
+                .query_map([], |row| row.get::<_, String>(1))?
+                .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+            Ok(names)
+        })
+        .await?;
+    let expected = [
+        "id",
+        "project",
+        "topic_id",
+        "scope_key",
+        "title",
+        "prompt",
+        "rationale",
+        "remark",
+        "environment",
+        "fact_time",
+        "verification_status",
+        "status",
+        "invalid_at",
+        "superseded_by",
+        "revision_no",
+        "metadata",
+        "created_at",
+        "updated_at",
+    ]
+    .map(str::to_owned)
+    .into_iter()
+    .collect();
+    assert_eq!(actual, expected);
     Ok(())
 }

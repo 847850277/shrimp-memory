@@ -50,11 +50,7 @@ CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
 CREATE TABLE IF NOT EXISTS prompt_memories (
     id TEXT COLLATE NOCASE NOT NULL PRIMARY KEY,
     topic_id TEXT COLLATE NOCASE,
-    knowledge_series_id TEXT COLLATE NOCASE,
-    version_no INTEGER NOT NULL DEFAULT 1,
-    previous_version_id TEXT COLLATE NOCASE,
-    relation_type TEXT COLLATE NOCASE NOT NULL DEFAULT 'initial',
-    related_memory_id TEXT COLLATE NOCASE,
+    revision_no INTEGER NOT NULL DEFAULT 1,
     environment TEXT COLLATE NOCASE,
     fact_time TEXT,
     verification_status TEXT COLLATE NOCASE NOT NULL DEFAULT 'unknown',
@@ -135,9 +131,8 @@ CREATE TABLE IF NOT EXISTS prompt_run_tags (
 );
 
 CREATE INDEX IF NOT EXISTS idx_memory_topics_project_updated ON memory_topics (project, updated_at);
-CREATE INDEX IF NOT EXISTS idx_prompt_memories_project_status_created_at ON prompt_memories (project, status, created_at);
-CREATE INDEX IF NOT EXISTS idx_prompt_memories_project_topic_created ON prompt_memories (project, topic_id, created_at);
-CREATE INDEX IF NOT EXISTS idx_prompt_memories_series_version ON prompt_memories (knowledge_series_id, version_no);
+CREATE INDEX IF NOT EXISTS idx_prompt_memories_project_status_updated_at ON prompt_memories (project, status, updated_at);
+CREATE INDEX IF NOT EXISTS idx_prompt_memories_project_topic_updated ON prompt_memories (project, topic_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_cluster_freezes_fingerprint ON prompt_memory_extract_cluster_freezes (cluster_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_cluster_freezes_project_retry ON prompt_memory_extract_cluster_freezes (project, status, next_retry_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_jobs_fingerprint ON prompt_memory_extract_jobs (pool_fingerprint);

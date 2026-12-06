@@ -15,7 +15,7 @@ pub(crate) struct PromptMemorySource {
     pub prompt_run_id: Uuid,
     /// 所属项目快照。
     pub project: Option<String>,
-    /// 来源角色：`evidence` / `confirmation` / `conflict`。
+    /// 来源角色：`evidence` / `confirmation` / `update`。
     pub relation_role: String,
     /// 关联创建时间。
     pub created_at: DateTime<Utc>,
@@ -37,7 +37,7 @@ pub(crate) fn deterministic_prompt_memory_source_id(
 pub(crate) fn normalize_source_relation_role(raw: &str) -> &'static str {
     match raw.trim().to_ascii_lowercase().as_str() {
         "confirmation" | "confirm" | "merge" => "confirmation",
-        "conflict" => "conflict",
+        "update" => "update",
         _ => "evidence",
     }
 }

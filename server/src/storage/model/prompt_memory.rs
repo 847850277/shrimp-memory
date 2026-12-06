@@ -3,9 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{
-    normalize_environment, normalize_relation_type, normalize_verification_status, PromptMemory,
-};
+use crate::domain::{normalize_environment, normalize_verification_status, PromptMemory};
 
 use super::common::{
     format_mysql_datetime, parse_mysql_datetime_from_east8,
@@ -19,11 +17,7 @@ use super::common::{
 pub(crate) struct PromptMemoryInsertModel {
     id: String,
     topic_id: Option<String>,
-    knowledge_series_id: Option<String>,
-    version_no: u32,
-    previous_version_id: Option<String>,
-    relation_type: String,
-    related_memory_id: Option<String>,
+    revision_no: u32,
     environment: Option<String>,
     fact_time: Option<String>,
     verification_status: String,
@@ -38,6 +32,7 @@ pub(crate) struct PromptMemoryInsertModel {
     superseded_by: Option<String>,
     metadata: String,
     created_at: String,
+    updated_at: String,
 }
 
 impl PromptMemoryInsertModel {
@@ -46,17 +41,7 @@ impl PromptMemoryInsertModel {
         Ok(Self {
             id: prompt_memory.id.to_string(),
             topic_id: prompt_memory.topic_id.map(|value| value.to_string()),
-            knowledge_series_id: prompt_memory
-                .knowledge_series_id
-                .map(|value| value.to_string()),
-            version_no: prompt_memory.version_no.max(1),
-            previous_version_id: prompt_memory
-                .previous_version_id
-                .map(|value| value.to_string()),
-            relation_type: normalize_relation_type(Some(&prompt_memory.relation_type)),
-            related_memory_id: prompt_memory
-                .related_memory_id
-                .map(|value| value.to_string()),
+            revision_no: prompt_memory.revision_no,
             environment: normalize_environment(prompt_memory.environment.as_deref()),
             fact_time: prompt_memory.fact_time.map(format_mysql_datetime),
             verification_status: normalize_verification_status(Some(
@@ -73,6 +58,7 @@ impl PromptMemoryInsertModel {
             superseded_by: prompt_memory.superseded_by.map(|value| value.to_string()),
             metadata: serde_json::to_string(&prompt_memory.metadata)?,
             created_at: format_mysql_datetime(prompt_memory.created_at),
+            updated_at: format_mysql_datetime(prompt_memory.updated_at),
         })
     }
 }
@@ -141,22 +127,10 @@ impl PromptMemoryProjectRowModel {
 pub(crate) struct PromptMemoryRowModel {
     #[serde(default)]
     pub catalog_key: Option<String>,
-    // Present only in the recall projection.
-    #[serde(default)]
-    pub latest_version_no: Option<u32>,
     id: String,
     #[serde(default)]
     topic_id: Option<String>,
-    #[serde(default)]
-    knowledge_series_id: Option<String>,
-    #[serde(default = "default_version_no")]
-    version_no: u32,
-    #[serde(default)]
-    previous_version_id: Option<String>,
-    #[serde(default = "default_relation_type")]
-    relation_type: String,
-    #[serde(default)]
-    related_memory_id: Option<String>,
+    revision_no: u32,
     #[serde(default)]
     environment: Option<String>,
     #[serde(default)]
@@ -174,14 +148,7 @@ pub(crate) struct PromptMemoryRowModel {
     superseded_by: Option<String>,
     metadata: String,
     created_at: String,
-}
-
-fn default_version_no() -> u32 {
-    1
-}
-
-fn default_relation_type() -> String {
-    "initial".to_string()
+    updated_at: String,
 }
 
 fn default_verification_status() -> String {
@@ -190,32 +157,17 @@ fn default_verification_status() -> String {
 
 impl PromptMemoryRowModel {
     pub(crate) fn read_cursor(&self) -> (String, String) {
-        (self.created_at.clone(), self.id.clone())
+        (self.updated_at.clone(), self.id.clone())
     }
 
     /// 将查询结果恢复为领域层 `PromptMemory`。
     pub(crate) fn into_domain(self) -> Result<PromptMemory> {
         let id = Uuid::parse_str(&self.id)
             .with_context(|| format!("failed to parse prompt memory id: {}", self.id))?;
-        let knowledge_series_id = parse_optional_uuid(
-            self.knowledge_series_id.as_deref(),
-            "prompt memory knowledge_series_id",
-        )?
-        .or(Some(id));
         Ok(PromptMemory {
             id,
             topic_id: parse_optional_uuid(self.topic_id.as_deref(), "prompt memory topic_id")?,
-            knowledge_series_id,
-            version_no: self.version_no.max(1),
-            previous_version_id: parse_optional_uuid(
-                self.previous_version_id.as_deref(),
-                "prompt memory previous_version_id",
-            )?,
-            relation_type: normalize_relation_type(Some(&self.relation_type)),
-            related_memory_id: parse_optional_uuid(
-                self.related_memory_id.as_deref(),
-                "prompt memory related_memory_id",
-            )?,
+            revision_no: self.revision_no,
             environment: normalize_environment(self.environment.as_deref()),
             fact_time: parse_optional_mysql_datetime_from_east8(
                 self.fact_time.as_deref(),
@@ -241,6 +193,7 @@ impl PromptMemoryRowModel {
                 format!("failed to parse prompt memory metadata: {}", self.metadata)
             })?,
             created_at: parse_mysql_datetime_from_east8(&self.created_at)?,
+            updated_at: parse_mysql_datetime_from_east8(&self.updated_at)?,
         })
     }
 }
@@ -252,14 +205,9 @@ mod tests {
     fn row_with_invalid_at(invalid_at: Option<&str>) -> PromptMemoryRowModel {
         PromptMemoryRowModel {
             catalog_key: None,
-            latest_version_no: None,
             id: "11111111-1111-4111-8111-111111111111".to_string(),
             topic_id: None,
-            knowledge_series_id: None,
-            version_no: 1,
-            previous_version_id: None,
-            relation_type: "initial".to_string(),
-            related_memory_id: None,
+            revision_no: 1,
             environment: None,
             fact_time: None,
             verification_status: "unknown".to_string(),
@@ -274,6 +222,7 @@ mod tests {
             superseded_by: None,
             metadata: "{}".to_string(),
             created_at: "2026-04-27 16:00:00.000000".to_string(),
+            updated_at: "2026-04-27 16:00:00.000000".to_string(),
         }
     }
 

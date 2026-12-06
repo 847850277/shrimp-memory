@@ -83,7 +83,7 @@ pub(super) fn curate(db: &Connection, id: Uuid, patch: CurateMemory) -> Result<P
         verification_status = coalesce(:verification, verification_status),
         environment = coalesce(:environment, environment),
         remark = CASE WHEN :set_remark THEN :remark ELSE remark END,
-        topic_id = coalesce(:topic, topic_id), updated_at = utc_now()
+        topic_id = coalesce(:topic, topic_id), revision_no = revision_no + 1, updated_at = utc_now()
         WHERE id = :id RETURNING *";
     let get = |id: Uuid| {
         db.query_row(
@@ -132,7 +132,7 @@ pub(super) fn merge(db: &Connection, req: MergeTopics) -> Result<TopicMergeResul
             THEN json_extract(metadata, '$.topic_key') END, CASE WHEN json_type(metadata, '$.topic_title')='text'
             THEN json_extract(metadata, '$.topic_title') END
         FROM prompt_memories WHERE project = ? AND nullif(topic_id, '') IS NULL ORDER BY created_at, id";
-    const MOVE_REGISTERED: &str = "UPDATE prompt_memories SET topic_id = ?, updated_at = utc_now() WHERE project = ? AND topic_id = ?";
+    const MOVE_REGISTERED: &str = "UPDATE prompt_memories SET revision_no = revision_no + 1, topic_id = ?, updated_at = utc_now() WHERE project = ? AND topic_id = ?";
     const ARCHIVE: &str = "UPDATE memory_topics
         SET status = 'archived', metadata = json_set(metadata, '$.merged_into_topic_id', ?1, '$.reason', ?2),
             updated_at = utc_now()

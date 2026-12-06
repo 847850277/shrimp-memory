@@ -5,12 +5,12 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="light">
   <meta name="referrer" content="no-referrer">
-  <title>知识演进树 · Shrimp Memory</title>
-  <link rel="stylesheet" href="/ui/style.css">
-  <script src="/ui/app.js" defer></script>
+  <title>话题与记忆 · Shrimp Memory</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
 </head>
 <body>
-  <a class="skip-link" href="#main">跳到知识演进树</a>
+  <a class="skip-link" href="#main">跳到话题与记忆</a>
   <header class="topbar">
     <div class="brand"><span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i></span><strong>Shrimp Memory</strong><span class="brand-divider" aria-hidden="true"></span><span class="brand-subtitle">记忆控制台</span></div>
     <label class="token-field"><span>管理口令</span><input id="admin-token" type="password" autocomplete="off" spellcheck="false" placeholder="按需输入" title="仅在当前浏览会话保存，用于校准与话题合并"></label>
@@ -21,7 +21,7 @@
       <nav id="projects" aria-label="选择项目" aria-busy="true"><span class="sidebar-note">正在读取项目…</span></nav>
     </aside>
     <main id="main" tabindex="-1">
-      <header class="page-heading"><div><div class="project-indicator" id="active-project">项目工作区</div><h1>知识演进树</h1></div>
+      <header class="page-heading"><div><div class="project-indicator" id="active-project">项目工作区</div><h1>话题与记忆</h1></div>
         <button class="button refresh" type="button" id="refresh"><span class="refresh-icon" aria-hidden="true">↻</span>刷新</button>
       </header>
       <dl class="metrics" aria-label="项目统计">
@@ -31,13 +31,13 @@
         <div><dt><i class="metric-dot dot-pending"></i>待提取记录</dt><dd id="metric-pending">—</dd></div>
       </dl>
       <section class="tree-panel" aria-labelledby="tree-heading">
-        <header class="tree-heading"><h2 id="tree-heading">话题与知识系列</h2><span class="tree-count" id="tree-count" aria-live="polite"></span></header>
+        <header class="tree-heading"><h2 id="tree-heading">话题与完整记忆</h2><span class="tree-count" id="tree-count" aria-live="polite"></span></header>
         <div class="toolbar">
           <label class="search-field"><span class="search-icon" aria-hidden="true"></span><span class="sr-only">搜索话题或记忆</span><input type="search" id="search" maxlength="512" placeholder="搜索话题或记忆" autocomplete="off"></label>
-          <label class="history-toggle"><input id="include-inactive" type="checkbox"><span class="switch-track" aria-hidden="true"></span>显示历史</label>
+          <label class="history-toggle"><input id="include-inactive" type="checkbox"><span class="switch-track" aria-hidden="true"></span>显示非活跃记忆</label>
           <button class="button" id="merge-topics" type="button" disabled>合并话题</button>
         </div>
-        <div id="tree" aria-busy="true"><div class="empty-state">正在读取演进树…</div></div>
+        <div id="tree" aria-busy="true"><div class="empty-state">正在读取记忆卡片…</div></div>
       </section>
     </main>
   </div>
@@ -52,10 +52,8 @@
     <form id="curate-form" class="dialog-form">
       <div class="field-group">
         <label>生命周期<select name="status" required><option value="active">有效</option><option value="deprecated">已弃用</option><option value="superseded">已被替代</option><option value="rejected">已驳回</option></select></label>
-        <label>验证状态<select name="verification_status" required><option value="unknown">未确认</option><option value="planned">计划中</option><option value="implemented_local">本地已实现</option><option value="deployed_unverified">已部署待验证</option><option value="verified_local">本地已验证</option><option value="verified_production">线上已验证</option></select></label>
       </div>
       <label id="superseded-field" hidden>替代记忆 ID<input name="superseded_by" placeholder="同项目中的记忆 UUID" spellcheck="false"></label>
-      <label>适用环境<select name="environment"><option value="" disabled>未指定</option><option value="unknown">未知</option><option value="general">通用</option><option value="local">本地</option><option value="staging">预发</option><option value="production">生产</option><option value="ci">CI</option></select></label>
       <fieldset><legend>话题归属</legend><div class="field-group"><label>话题键<input name="topic_key" list="topic-keys" placeholder="输入或选择话题键" spellcheck="false"></label><label>话题标题 <small>可选</small><input name="topic_title" placeholder="新话题的展示名称"></label></div></fieldset>
       <label>校准备注<textarea name="remark" rows="3" placeholder="记录此次校准的依据"></textarea></label>
       <p id="curate-error" class="form-error" role="alert" hidden></p>
@@ -79,6 +77,6 @@
 
   <datalist id="topic-keys"></datalist>
   <div id="notice" class="notice" role="status" aria-live="polite" hidden></div>
-  <noscript>请启用 JavaScript 以查看演进树和校准记忆。</noscript>
+  <noscript>请启用 JavaScript 以查看记忆卡片和校准记忆。</noscript>
 </body>
 </html>

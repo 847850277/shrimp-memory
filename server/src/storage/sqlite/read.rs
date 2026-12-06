@@ -112,14 +112,12 @@ pub(super) fn memories(db: &Connection, q: &PromptMemoryReadQuery) -> Result<Vec
     let mut s = Select::new(from);
     s.eq("m.id", &q.id);
     s.eq("m.topic_id", &q.topic_id);
-    s.eq(
-        "coalesce(nullif(m.knowledge_series_id,''),m.id)",
-        &q.knowledge_series_id,
-    );
     s.eq("m.scope_key", &q.scope_key);
     s.eq("m.project", &q.project);
     s.eq("m.status", &q.status);
-    if let Some(key) = &q.topic_key {
+    if q.topic_key.as_deref() == Some(crate::domain::UNCLASSIFIED_TOPIC_KEY) {
+        s.sql.push_str(" AND m.topic_id IS NULL");
+    } else if let Some(key) = &q.topic_key {
         let p = s.bind(key.clone());
         s.sql.push_str(&format!(" AND coalesce(t.topic_key,legacy_topic_key(
             CASE WHEN json_type(m.metadata,'$.topic_key')='text' THEN json_extract(m.metadata,'$.topic_key') END,m.scope_key)) = {p}"));
@@ -130,7 +128,7 @@ pub(super) fn memories(db: &Connection, q: &PromptMemoryReadQuery) -> Result<Vec
     }
     s.page(
         db,
-        "m.created_at DESC, m.id DESC",
+        "m.updated_at DESC, m.id DESC",
         q.limit,
         rows::prompt_memory,
     )
@@ -214,36 +212,26 @@ fn like_pattern(term: &str) -> String {
     pattern
 }
 
-fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<(PromptMemory, u32)>> {
-    // Only compact IDs and series heads are grouped. Bodies are returned for
-    // bounded candidates, while the head sees versions outside both windows.
-    let mut active = Select::new(
-        "SELECT id, project, coalesce(nullif(knowledge_series_id,''),id) AS series,
-        version_no, verification_status, created_at FROM prompt_memories",
-    );
+fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<PromptMemory>> {
+    let mut active = Select::new("SELECT id, project, updated_at FROM prompt_memories");
     active
         .sql
         .push_str(" AND status='active' AND invalid_at IS NULL");
     active.eq("project", &q.project);
-    let mut sql = format!(
-        "WITH active AS ({}), heads AS (
-        SELECT project,series,max(version_no) AS latest FROM active GROUP BY project,series)
-        ",
-        active.sql
-    );
+    let mut sql = format!("WITH active AS ({}) ", active.sql);
     let id_filter = q
         .memory_id
         .as_ref()
         .map(|id| format!(" WHERE a.id={}", active.bind(id.clone())))
         .unwrap_or_default();
     let count = active.bind(limit(q.limit));
-    let join_heads = "JOIN heads h ON h.project IS a.project AND h.series=a.series";
     if q.context_order {
-        sql.push_str(&format!("SELECT m.*, h.latest FROM active a {join_heads}
-            JOIN prompt_memories m ON m.id=a.id {id_filter} ORDER BY (a.version_no=h.latest) DESC,
-            verification_rank(a.verification_status) DESC, a.version_no DESC, a.created_at DESC, a.id DESC LIMIT {count}"));
+        sql.push_str(&format!(
+            "SELECT m.* FROM active a JOIN prompt_memories m ON m.id=a.id
+            {id_filter} ORDER BY a.updated_at DESC, a.id DESC LIMIT {count}"
+        ));
     } else {
-        sql.push_str(&format!(", recent AS (SELECT a.id FROM active a {id_filter} ORDER BY a.created_at DESC,a.id DESC LIMIT {count})"));
+        sql.push_str(&format!(", recent AS (SELECT a.id FROM active a {id_filter} ORDER BY a.updated_at DESC,a.id DESC LIMIT {count})"));
         let mut candidates = "SELECT id FROM recent".to_string();
         if q.memory_id.is_none() && !q.search_terms.is_empty() {
             let patterns: Vec<_> = q
@@ -262,15 +250,13 @@ fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<(PromptMemory, u
                     OR m.scope_key LIKE k.value ESCAPE '\' OR m.rationale LIKE k.value ESCAPE '\'
                     OR m.remark LIKE k.value ESCAPE '\' OR t.title LIKE k.value ESCAPE '\'
                     OR t.topic_key LIKE k.value ESCAPE '\'
-                GROUP BY a.id ORDER BY min(k.key), a.created_at DESC, a.id DESC LIMIT {budget})"));
+                GROUP BY a.id ORDER BY min(k.key), a.updated_at DESC, a.id DESC LIMIT {budget})"));
             candidates.push_str(" UNION SELECT id FROM hits");
         }
         sql.push_str(&format!(
-            " SELECT m.*, h.latest FROM ({candidates}) c JOIN active a ON c.id=a.id
-            {join_heads} JOIN prompt_memories m ON m.id=a.id ORDER BY a.created_at DESC,a.id DESC"
+            " SELECT m.* FROM ({candidates}) c JOIN active a ON c.id=a.id
+            JOIN prompt_memories m ON m.id=a.id ORDER BY a.updated_at DESC,a.id DESC"
         ));
     }
-    rows(db, &sql, params_from_iter(active.args), |r| {
-        Ok((rows::prompt_memory(r)?, r.get("latest")?))
-    })
+    rows(db, &sql, params_from_iter(active.args), rows::prompt_memory)
 }

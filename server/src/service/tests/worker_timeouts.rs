@@ -53,7 +53,6 @@ impl PromptMemoryPoolExtractor for SlowExtractor {
         _: &PromptMemoryExtractJobConfig,
         runs: &[PromptRun],
         tags: &[PromptRunTag],
-        _: &[MemoryTopic],
         _: &[PromptMemory],
     ) -> Result<Option<PromptMemoryPoolExtraction>> {
         sleep(self.delay).await;

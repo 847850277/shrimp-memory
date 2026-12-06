@@ -2,7 +2,6 @@
 .env
 .env.*
 /deploy/server/server.env
-*.ab.env
 .idea
 *.db
 *.db-wal

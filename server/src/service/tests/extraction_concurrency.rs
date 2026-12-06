@@ -64,7 +64,6 @@ impl PromptMemoryPoolExtractor for ObservedExtractor {
         _: &PromptMemoryExtractJobConfig,
         runs: &[PromptRun],
         tags: &[PromptRunTag],
-        _: &[MemoryTopic],
         memories: &[PromptMemory],
     ) -> Result<Option<PromptMemoryPoolExtraction>> {
         let project = runs[0].project.as_deref().unwrap();
@@ -98,8 +97,8 @@ impl PromptMemoryPoolExtractor for ObservedExtractor {
         else {
             anyhow::bail!("expected a complete three-run theme");
         };
-        let head = memories.iter().max_by_key(|memory| memory.version_no);
-        let version = head.map_or(1, |memory| memory.version_no + 1);
+        let head = memories.iter().max_by_key(|memory| memory.revision_no);
+        let version = head.map_or(1, |memory| memory.revision_no + 1);
         candidate.title = format!("提取间隔第 {version} 版");
         candidate.prompt = format!("项目提取间隔更新为 {version} 分钟。");
         self.activity
@@ -108,9 +107,10 @@ impl PromptMemoryPoolExtractor for ObservedExtractor {
             .completed
             .insert(project.into(), Instant::now());
         Ok(Some(match head {
-            Some(head) => PromptMemoryPoolExtraction::CreateVersion(PromptMemoryVersionCandidate {
+            Some(head) => PromptMemoryPoolExtraction::UpdateMemory(PromptMemoryUpdateCandidate {
                 candidate,
                 target_prompt_memory_id: head.id,
+                expected_revision_no: head.revision_no,
                 reason: Some("同项目配置演进".into()),
                 confidence: None,
             }),
@@ -129,21 +129,16 @@ fn config(concurrency: usize, full_sweep: bool) -> PromptMemoryExtractJobConfig 
 }
 
 fn assert_version_chain(memories: &[PromptMemory], project: &str, count: usize) {
-    let mut chain: Vec<_> = memories
+    let cards: Vec<_> = memories
         .iter()
         .filter(|m| m.project.as_deref() == Some(project))
         .collect();
-    chain.sort_by_key(|m| m.version_no);
-    assert_eq!(chain.len(), count, "{project}");
-    for (index, memory) in chain.iter().enumerate() {
-        assert_eq!(memory.version_no, (index + 1) as u32);
-        assert_eq!(memory.knowledge_series_id, Some(chain[0].id));
-        assert_eq!(memory.topic_id, chain[0].topic_id);
-        assert_eq!(
-            memory.previous_version_id,
-            index.checked_sub(1).map(|i| chain[i].id)
-        );
-    }
+    assert_eq!(cards.len(), 1, "{project}");
+    assert_eq!(cards[0].revision_no, count as u32);
+    assert_eq!(
+        cards[0].metadata["history"].as_array().map_or(0, Vec::len),
+        count.saturating_sub(1).min(20)
+    );
 }
 
 #[tokio::test(start_paused = true)]

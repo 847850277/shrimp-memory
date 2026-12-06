@@ -103,8 +103,8 @@ async fn console_routes_embed_assets_and_return_complete_searchable_evidence() {
     let store = fixture();
     let routes = Routes::new(&store, Some("test-console"));
     for (path, mime, needle) in [
-        ("/", "text/html", "/ui/app.js"),
-        ("/ui", "text/html", "/ui/style.css"),
+        ("/", "text/html", "./app.js"),
+        ("/ui", "text/html", "./style.css"),
         ("/ui/style.css", "text/css", "body"),
         ("/ui/app.js", "text/javascript", "sessionStorage"),
     ] {
@@ -136,10 +136,11 @@ async fn console_routes_embed_assets_and_return_complete_searchable_evidence() {
         .iter()
         .find(|t| t["topic_key"] == "transport")
         .unwrap();
-    let vs = topic["series"][0]["versions"].as_array().unwrap();
+    let vs = topic["memories"].as_array().unwrap();
     assert_eq!(vs.len(), 2);
-    assert_eq!(vs[0]["version_no"], 1);
-    assert_eq!(vs[1]["version_no"], 2);
+    assert!(vs
+        .iter()
+        .all(|v| v["revision_no"].is_number() && v["prompt"].is_string()));
     for v in vs {
         let sources = v["sources"].as_array().unwrap();
         assert_eq!(sources.len(), 1);
@@ -149,7 +150,7 @@ async fn console_routes_embed_assets_and_return_complete_searchable_evidence() {
         assert!(sources[0]["created_at"].is_string());
         assert!(sources[0].get("response_text").is_none());
     }
-    assert!(tree.to_string().contains("parallel"));
+    assert!(!tree.to_string().contains("knowledge_series"));
     assert!(!tree.to_string().contains("obsolete"));
     let historical = routes
         .json(
@@ -160,9 +161,9 @@ async fn console_routes_embed_assets_and_return_complete_searchable_evidence() {
             StatusCode::OK,
         )
         .await;
-    let versions = &historical["topics"][0]["series"][0]["versions"];
+    let versions = &historical["topics"][0]["memories"];
     assert_eq!(versions[0]["status"], "deprecated");
-    assert_eq!(versions[0]["relation_type"], "conflict");
+    assert!(versions[0].get("relation_type").is_none());
     let empty = routes
         .json(
             Method::GET,
@@ -185,8 +186,7 @@ async fn console_routes_embed_assets_and_return_complete_searchable_evidence() {
     {
         let mut s = store.state.lock().unwrap();
         for n in 100..310 {
-            let mut m = sample_prompt_memory(uid(n), "project/demo/legacy", "legacy", "旧版记忆");
-            m.knowledge_series_id = None;
+            let m = sample_prompt_memory(uid(n), "project/demo/legacy", "legacy", "旧版记忆");
             s.saved_prompt_memories.push(m);
             let mut tag = s.saved_tags[0].clone();
             tag.id = uid(1000 + n);
@@ -201,9 +201,9 @@ async fn console_routes_embed_assets_and_return_complete_searchable_evidence() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|t| t["topic_key"] == "legacy")
+        .find(|t| t["topic_key"] == "unclassified")
         .unwrap();
-    assert_eq!(legacy["series"].as_array().unwrap().len(), 210);
+    assert_eq!(legacy["memories"].as_array().unwrap().len(), 210);
     let evidence = routes
         .json(
             Method::GET,

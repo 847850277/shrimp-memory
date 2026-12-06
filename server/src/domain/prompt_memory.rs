@@ -5,24 +5,16 @@ use uuid::Uuid;
 
 /// 提示词记忆（知识点）对象。
 ///
-/// 按话题组织、保留版本演进与适用限定条件（环境、事实时间、验证状态），
-/// 供召回阶段由大模型结合当前上下文判断适用性。
+/// 按话题组织完整、可持续原地更新的知识卡片。
+/// 三个旧限定列仅为存储兼容保留，不参与抽取或召回排序。
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct PromptMemory {
     /// 提示记忆主键。
     pub id: Uuid,
     /// 归属话题主键（关联 `memory_topics.id`）。
     pub topic_id: Option<Uuid>,
-    /// 同一知识点系列标识（v1 默认等于自身 id，后续版本沿用同一系列 ID）。
-    pub knowledge_series_id: Option<Uuid>,
-    /// 知识点版本号（从 1 递增）。
-    pub version_no: u32,
-    /// 前一版本知识点主键。
-    pub previous_version_id: Option<Uuid>,
-    /// 与已有知识的关系类型：`initial` / `version_update` / `parallel` / `conflict`。
-    pub relation_type: String,
-    /// 冲突或演进关联的目标知识点主键。
-    pub related_memory_id: Option<Uuid>,
+    /// 原地更新并发控制序号。
+    pub revision_no: u32,
     /// 适用环境：`local` / `staging` / `production` / `ci` / `general` / `unknown`。
     pub environment: Option<String>,
     /// 事实发生时间（业务时间）。
@@ -51,6 +43,7 @@ pub(crate) struct PromptMemory {
     pub metadata: Value,
     /// 创建时间。
     pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
 }
 
 /// 归一化适用环境字段。
@@ -69,16 +62,6 @@ pub(crate) fn normalize_environment(raw: Option<&str>) -> Option<String> {
         _ => "unknown",
     };
     Some(normalized.to_string())
-}
-
-pub(crate) fn verification_rank(status: &str) -> u8 {
-    match status {
-        "verified_production" => 4,
-        "verified_local" => 3,
-        "deployed_unverified" => 2,
-        "implemented_local" => 1,
-        _ => 0,
-    }
 }
 
 /// 归一化验证状态字段。
@@ -103,16 +86,63 @@ pub(crate) fn normalize_verification_status(raw: Option<&str>) -> String {
     .to_string()
 }
 
-/// 归一化知识点关系类型字段。
-pub(crate) fn normalize_relation_type(raw: Option<&str>) -> String {
-    let Some(raw) = raw.map(str::trim).filter(|value| !value.is_empty()) else {
-        return "initial".to_string();
-    };
-    match raw.to_ascii_lowercase().as_str() {
-        "version_update" | "new_version" | "version" => "version_update",
-        "parallel" | "coexist" => "parallel",
-        "conflict" | "contradiction" => "conflict",
-        _ => "initial",
+impl PromptMemory {
+    /// Produce a complete replacement and a bounded, non-recursive audit trail.
+    /// Evidence-only merges keep the body and history unchanged.
+    pub(crate) fn next_revision(
+        &self,
+        candidate: Option<&super::PromptMemoryCandidate>,
+    ) -> anyhow::Result<Self> {
+        let mut next = self.clone();
+        if let Some(candidate) = candidate {
+            anyhow::ensure!(self.project == candidate.project, "update project mismatch");
+            anyhow::ensure!(
+                !candidate.title.trim().is_empty() && !candidate.prompt.trim().is_empty(),
+                "update_memory requires a non-empty complete title and prompt"
+            );
+            let old_len = self.prompt.chars().count();
+            let new_len = candidate.prompt.trim().chars().count();
+            // Replacing an obsolete procedure can legitimately shorten a card.
+            // This is an anomaly guard, not a semantic proof of fact retention.
+            anyhow::ensure!(new_len * 100 >= old_len * 50,
+                "update_memory rejected suspicious shrinkage; retain the old prerequisites and details");
+            anyhow::ensure!(
+                new_len <= 500_000,
+                "update_memory body exceeds safety limit"
+            );
+            let mut snapshot = serde_json::to_value(self)?;
+            if let Some(metadata) = snapshot["metadata"].as_object_mut() {
+                metadata.remove("history");
+            }
+            let mut history = self
+                .metadata
+                .get("history")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            history.push(snapshot);
+            if history.len() > 20 {
+                history.drain(..history.len() - 20);
+            }
+            if !next.metadata.is_object() {
+                next.metadata = serde_json::json!({"original_metadata": self.metadata});
+            }
+            next.metadata["history"] = Value::Array(history);
+            next.title = candidate.title.trim().to_owned();
+            next.prompt = candidate.prompt.trim().to_owned();
+            // Omitted explanatory text must never silently erase established context.
+            next.rationale = candidate
+                .rationale
+                .clone()
+                .or_else(|| self.rationale.clone());
+            next.remark = candidate.remark.clone().or_else(|| self.remark.clone());
+            // Preserve legacy storage-only qualifiers without asking the model for them.
+        }
+        next.revision_no = self
+            .revision_no
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("revision overflow"))?;
+        next.updated_at = Utc::now();
+        Ok(next)
     }
-    .to_string()
 }

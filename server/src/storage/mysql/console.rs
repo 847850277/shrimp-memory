@@ -50,7 +50,6 @@ pub(super) async fn project_tree_in_transaction(
             topic_key: None,
             id: None,
             topic_id: None,
-            knowledge_series_id: None,
             scope_key: None,
             project: Some(project.into()),
             status: None,

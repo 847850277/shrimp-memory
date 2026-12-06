@@ -80,8 +80,56 @@ pub struct PromptMemoryExtractJobConfig {
     pub skip_ttl_seconds: u64,
     /// prompt_memory 自动归纳的 LLM 输出 token 上限，复用当前 provider 的 max tokens。
     pub max_tokens: u32,
-    /// 可选单项目过滤器（例如仅在 A/B 新库回放单个项目时使用）。
+    /// 可选单项目过滤器（用于聚焦处理指定项目）。
     pub project_filter: Option<String>,
+}
+
+/// Independent classification of already extracted memory cards.
+#[derive(Clone, Debug)]
+pub struct PromptMemoryTopicJobConfig {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub batch_size: u64,
+}
+impl Default for PromptMemoryTopicJobConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: 60,
+            batch_size: 20,
+        }
+    }
+}
+impl PromptMemoryTopicJobConfig {
+    pub(crate) fn from_dotenv(source: &DotenvConfig) -> Result<Self> {
+        let defaults = Self::default();
+        let result = Self {
+            enabled: read_optional_bool(
+                source,
+                "PROMPT_MEMORY_TOPIC_JOB_ENABLED",
+                defaults.enabled,
+            )?,
+            interval_seconds: read_optional_u64(
+                source,
+                "PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS",
+                defaults.interval_seconds,
+            )?,
+            batch_size: read_optional_u64(
+                source,
+                "PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE",
+                defaults.batch_size,
+            )?,
+        };
+        ensure!(
+            result.interval_seconds > 0,
+            "PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS must be positive"
+        );
+        ensure!(
+            (1..=100).contains(&result.batch_size),
+            "PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE must be between 1 and 100"
+        );
+        Ok(result)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -448,11 +496,8 @@ impl PromptRunDigestJobConfig {
 impl PromptMemoryExtractJobConfig {
     pub(crate) fn from_dotenv(source: &DotenvConfig) -> Result<Self> {
         let mut config = Self::default();
-        config.enabled = read_optional_bool(
-            source,
-            "PROMPT_MEMORY_EXTRACT_JOB_ENABLED",
-            config.enabled,
-        )?;
+        config.enabled =
+            read_optional_bool(source, "PROMPT_MEMORY_EXTRACT_JOB_ENABLED", config.enabled)?;
         config.full_sweep = read_optional_bool(
             source,
             "PROMPT_MEMORY_EXTRACT_JOB_FULL_SWEEP",
@@ -680,6 +725,32 @@ mod tests {
     use super::*;
 
     static DOTENV_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    #[test]
+    fn topic_job_defaults_environment_and_bounds_are_independent_of_extraction() {
+        let defaults = PromptMemoryTopicJobConfig::from_dotenv(&dotenv_from("")).unwrap();
+        assert!(defaults.enabled);
+        assert_eq!(defaults.interval_seconds, 60);
+        assert_eq!(defaults.batch_size, 20);
+        let mut source = dotenv_from("PROMPT_MEMORY_EXTRACT_JOB_ENABLED=false");
+        source.inherit_runtime_settings(|key| match key {
+            "PROMPT_MEMORY_TOPIC_JOB_ENABLED" => Some("true".into()),
+            "PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS" => Some("30".into()),
+            "PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE" => Some("1".into()),
+            _ => None,
+        });
+        let config = PromptMemoryTopicJobConfig::from_dotenv(&source).unwrap();
+        assert!(config.enabled);
+        assert_eq!((config.interval_seconds, config.batch_size), (30, 1));
+        for raw in [
+            "PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS=0",
+            "PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE=0",
+            "PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE=101",
+            "PROMPT_MEMORY_TOPIC_JOB_ENABLED=maybe",
+        ] {
+            assert!(PromptMemoryTopicJobConfig::from_dotenv(&dotenv_from(raw)).is_err());
+        }
+    }
 
     #[test]
     fn prompt_memory_extract_concurrency_defaults_parses_and_bounds_values() {

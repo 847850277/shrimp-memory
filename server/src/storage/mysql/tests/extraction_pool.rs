@@ -16,7 +16,7 @@ async fn extraction_topic_catalog_keeps_aliases_and_does_not_use_the_display_lim
     }])).unwrap());
     let topics = MemoryTopicMapper::query(
         &db,
-        &MemoryTopicReadQuery::for_project_extraction("project's name"),
+        &MemoryTopicReadQuery::for_project_catalog("project's name"),
     )
     .await
     .unwrap();

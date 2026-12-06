@@ -170,7 +170,7 @@ pub(super) async fn curate_in_transaction(
     tx.exec(
         "UPDATE prompt_memories SET status = COALESCE(?, status), invalid_at = IF(?, ?, invalid_at),
            superseded_by = IF(?, ?, superseded_by), verification_status = COALESCE(?, verification_status),
-           environment = COALESCE(?, environment), remark = IF(?, ?, remark), topic_id = COALESCE(?, topic_id)
+           environment = COALESCE(?, environment), remark = IF(?, ?, remark), topic_id = COALESCE(?, topic_id), revision_no = revision_no + 1
          WHERE id = ?",
         args,
     ).await?;
@@ -239,7 +239,7 @@ pub(super) async fn merge_in_transaction(
             }
             for batch in legacy.memories.chunks(500) {
                 let placeholders = vec!["?"; batch.len()].join(", ");
-                let sql = format!("UPDATE prompt_memories SET topic_id = ? WHERE project = ? AND (topic_id IS NULL OR topic_id = '') AND id IN ({placeholders})");
+                let sql = format!("UPDATE prompt_memories SET revision_no = revision_no + 1, topic_id = ? WHERE project = ? AND (topic_id IS NULL OR topic_id = '') AND id IN ({placeholders})");
                 let mut args = vec![target.to_string().into(), request.project.as_str().into()];
                 args.extend(batch.iter().map(|id| Value::from(id.to_string())));
                 moved += tx.exec(&sql, args).await?.rows_affected;
@@ -247,7 +247,7 @@ pub(super) async fn merge_in_transaction(
         }
         moved += tx
             .exec(
-                "UPDATE prompt_memories SET topic_id = ? WHERE project = ? AND topic_id = ?",
+                "UPDATE prompt_memories SET revision_no = revision_no + 1, topic_id = ? WHERE project = ? AND topic_id = ?",
                 vec![
                     target.to_string().into(),
                     request.project.clone().into(),
@@ -324,4 +324,95 @@ async fn activate_topic(
         "topic has an inconsistent deterministic ID"
     );
     Ok(id)
+}
+
+/// Every mutation and evidence marker commits or rolls back together.
+pub(super) async fn update_card(
+    tx: &dyn Executor,
+    expected: &PromptMemory,
+    next: &PromptMemory,
+    run_ids: &[Uuid],
+    tag_ids: &[Uuid],
+    updating: bool,
+) -> Result<()> {
+    let changed = tx
+        .exec(
+            "UPDATE prompt_memories SET title=?, prompt=?, rationale=?, remark=?,
+        environment=?, fact_time=?, verification_status=?, metadata=?, revision_no=?, updated_at=?
+        WHERE id=? AND revision_no=? AND project <=> ? AND status='active' AND invalid_at IS NULL",
+            vec![
+                next.title.clone().into(),
+                next.prompt.clone().into(),
+                nullable(next.rationale.clone()),
+                nullable(next.remark.clone()),
+                nullable(next.environment.clone()),
+                nullable(next.fact_time.map(format_mysql_datetime)),
+                next.verification_status.clone().into(),
+                next.metadata.to_string().into(),
+                next.revision_no.into(),
+                format_mysql_datetime(next.updated_at).into(),
+                expected.id.to_string().into(),
+                expected.revision_no.into(),
+                nullable(expected.project.clone()),
+            ],
+        )
+        .await?;
+    anyhow::ensure!(
+        changed.rows_affected == 1,
+        "revision conflict or target moved/inactive"
+    );
+    for id in run_ids {
+        #[derive(Deserialize)]
+        struct Run {
+            project: Option<String>,
+        }
+        let rows: Vec<Run> = rbatis::decode(
+            tx.query(
+                "SELECT project FROM prompt_runs WHERE id=?",
+                vec![id.to_string().into()],
+            )
+            .await?,
+        )?;
+        anyhow::ensure!(
+            rows.first().is_some_and(|run| run.project == next.project),
+            "source run missing or project mismatch"
+        );
+        let source = PromptMemorySource {
+            id: crate::domain::deterministic_prompt_memory_source_id(next.id, *id),
+            prompt_memory_id: next.id,
+            prompt_run_id: *id,
+            project: next.project.clone(),
+            relation_role: if updating { "update" } else { "confirmation" }.into(),
+            created_at: next.updated_at,
+        };
+        PromptMemorySourceMapper::upsert(tx, &PromptMemorySourceUpsertModel::from_domain(&source))
+            .await?;
+        tx.exec("UPDATE prompt_runs SET prompt_memory_id=COALESCE(prompt_memory_id,?), memory_extracted_at=? WHERE id=?",
+            vec![next.id.to_string().into(), format_mysql_datetime(next.updated_at).into(), id.to_string().into()]).await?;
+    }
+    for id in tag_ids {
+        #[derive(Deserialize)]
+        struct Tag {
+            project: Option<String>,
+            prompt_run_id: String,
+        }
+        let rows: Vec<Tag> = rbatis::decode(
+            tx.query(
+                "SELECT project,prompt_run_id FROM prompt_run_tags WHERE id=?",
+                vec![id.to_string().into()],
+            )
+            .await?,
+        )?;
+        anyhow::ensure!(
+            rows.first().is_some_and(|tag| tag.project == next.project
+                && run_ids.iter().any(|id| id.to_string() == tag.prompt_run_id)),
+            "source tag missing or outside selected project/runs"
+        );
+        tx.exec(
+            "UPDATE prompt_run_tags SET prompt_memory_id=COALESCE(prompt_memory_id,?) WHERE id=?",
+            vec![next.id.to_string().into(), id.to_string().into()],
+        )
+        .await?;
+    }
+    Ok(())
 }

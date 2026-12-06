@@ -3,56 +3,29 @@ use uuid::Uuid;
 
 use crate::domain::PromptMemoryCandidate;
 
-/// 自动归纳候选池的处理结果（四态知识治理 + 初始创建 + 跳过）。
+/// Topic → complete Memory: create, evidence merge, in-place update, or skip.
 #[derive(Clone, Debug)]
 pub(crate) enum PromptMemoryPoolExtraction {
-    /// 创建首版知识点（独立话题或无相似知识点）。
     Create(PromptMemoryCandidate),
-    /// 同一话题、同一配置/环境的事实发生演进，保存为新版本并保留旧版本正文。
-    CreateVersion(PromptMemoryVersionCandidate),
-    /// 同话题下不同环境、阶段或方面的并列知识点。
-    CreateParallel(PromptMemoryParallelCandidate),
-    /// 与已有知识点矛盾或证据不足以判定谁生效，保留双方供召回方大模型判断。
-    CreateConflict(PromptMemoryConflictCandidate),
-    /// 同一事实再次确认，仅向已有知识点追加来源关联，不改写旧正文。
+    UpdateMemory(PromptMemoryUpdateCandidate),
     MergeIntoExisting(PromptMemoryMergeCandidate),
-    /// 候选池或候选知识点被判定为不适合沉淀。
     Skip(PromptMemorySkipCandidate),
 }
 
-/// 生成演进新版本知识点。
 #[derive(Clone, Debug)]
-pub(crate) struct PromptMemoryVersionCandidate {
+pub(crate) struct PromptMemoryUpdateCandidate {
     pub candidate: PromptMemoryCandidate,
     pub target_prompt_memory_id: Uuid,
+    pub expected_revision_no: u32,
     pub reason: Option<String>,
     pub confidence: Option<f32>,
 }
 
-/// 生成同话题并列知识点。
-#[derive(Clone, Debug)]
-pub(crate) struct PromptMemoryParallelCandidate {
-    pub candidate: PromptMemoryCandidate,
-    pub related_prompt_memory_id: Option<Uuid>,
-    pub reason: Option<String>,
-    pub confidence: Option<f32>,
-}
-
-/// 生成冲突知识点记录。
-#[derive(Clone, Debug)]
-pub(crate) struct PromptMemoryConflictCandidate {
-    pub candidate: PromptMemoryCandidate,
-    pub target_prompt_memory_id: Uuid,
-    pub reason: Option<String>,
-    pub confidence: Option<f32>,
-}
-
-/// 合并到已有知识点时需要追加的来源信息。
 #[derive(Clone, Debug)]
 pub(crate) struct PromptMemoryMergeCandidate {
+    pub candidate: PromptMemoryCandidate,
     pub prompt_memory_id: Uuid,
-    pub source_prompt_run_ids: Vec<Uuid>,
-    pub source_prompt_run_tag_ids: Vec<Uuid>,
+    pub expected_revision_no: u32,
     pub reason: Option<String>,
     pub confidence: Option<f32>,
 }
@@ -75,16 +48,10 @@ pub(crate) struct PromptMemoryLifecycleDecision {
 
 #[derive(Debug, Deserialize)]
 pub(super) struct LlmPromptMemoryPoolResponse {
-    pub topic_key: Option<String>,
-    pub topic_title: Option<String>,
-    pub topic_description: Option<String>,
     pub title: Option<String>,
     pub prompt: Option<String>,
     pub rationale: Option<String>,
     pub remark: Option<String>,
-    pub environment: Option<String>,
-    pub verification_status: Option<String>,
-    pub fact_time: Option<String>,
     pub scope_key: Option<String>,
     pub confidence: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_optional_card_ids")]
@@ -97,8 +64,12 @@ pub(super) struct LlmPromptMemoryPoolResponse {
     pub skip_reason: Option<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub(super) struct LlmPromptMemoryDedupResponse {
+    pub title: Option<String>,
+    pub prompt: Option<String>,
+    pub rationale: Option<String>,
+    pub remark: Option<String>,
     pub decision: Option<String>,
     pub target_prompt_memory_id: Option<Uuid>,
     pub merge_prompt_memory_id: Option<Uuid>,

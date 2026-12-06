@@ -130,7 +130,8 @@ pub(crate) async fn handle_mcp(req: &mut Request, depot: &mut Depot, res: &mut R
         return;
     }
 
-    if request.method == "tools/call"
+    if !state.config.mcp_read_only
+        && request.method == "tools/call"
         && matches!(
             request
                 .params
@@ -265,7 +266,13 @@ async fn dispatch_request(
             .map_err(|error| DispatchError::Internal(method, error)),
         "tools/list" => {
             let result = ListToolsResult {
-                tools: registry.definitions(),
+                tools: registry
+                    .definitions()
+                    .into_iter()
+                    .filter(|tool| {
+                        !state.config.mcp_read_only || super::tools::is_read_only_tool(&tool.name)
+                    })
+                    .collect(),
                 next_cursor: None,
             };
             to_value(result)
