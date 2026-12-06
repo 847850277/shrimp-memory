@@ -108,6 +108,85 @@ fn prompt_budget_and_per_card_limits_match_validation_without_truncating_legacy_
     assert_eq!(input["candidate_prompt_memory"]["prompt_chars"], 500);
 }
 
+fn dedup_rule_prompts() -> (String, Value) {
+    let old = build_test_memory(Uuid::new_v4(), "执行流程", &"旧".repeat(2_000));
+    let input = serde_json::from_str(&build_dedup_user_prompt(&draft(&old, 500), &[old])).unwrap();
+    let system = include_str!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../prompts/prompt_memory_dedup.md"
+    ));
+    (system.to_owned(), input)
+}
+
+#[test]
+fn dedup_rules_prefer_budgeted_updates_and_disallow_detail_or_replacement_splits() {
+    let (system, input) = dedup_rule_prompts();
+    for prompt in [system, input.to_string()] {
+        for required in [
+            "同一对象、接口、流程或脚本",
+            "方案替换、状态推进、参数调整、版本适配及步骤/细节补充",
+            "< 3,500 字或可精炼容纳）时优先 update_memory",
+            "旧卡未覆盖新增细节 / 新字段 / 新章节”不能单独作为 create 理由",
+            "版本升级 / 参数适配 / 融合工作较多”不构成 create 理由",
+            "新方案整体替代旧方案 / 新旧结论相反”属于直接演进替换",
+            "应 update_memory 用一句话交代旧方案并写出最新真相",
+            "不属于长期并存的独立分支",
+            "不得继续变长",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "missing decision rule: {required}"
+            );
+        }
+    }
+    assert!(input["decision_rules"]["merge"]
+        .as_str()
+        .unwrap()
+        .contains("已完整覆盖全部事实"));
+}
+
+#[test]
+fn dedup_create_requires_nearest_card_and_a_concrete_independent_boundary() {
+    let (system, input) = dedup_rule_prompts();
+    for prompt in [
+        system.as_str(),
+        input["decision_rules"]["create"].as_str().unwrap(),
+    ] {
+        for required in [
+            "存在相近旧卡时，reason 必须写明最接近旧卡的 ID",
+            "为何无法在预算内精炼融合",
+            "仅当真正属于不同子模块/独立故障域",
+            "oversized=true",
+            "且候选有独立复用边界",
+            "不同环境方案长期并存互不替代时才 create",
+            "同一具体机制的直接更新仍应精炼后 update_memory",
+        ] {
+            assert!(
+                prompt.contains(required),
+                "missing create requirement: {required}"
+            );
+        }
+    }
+}
+
+#[test]
+fn dedup_examples_are_shared_generic_scenarios_without_project_identifiers() {
+    let (system, input) = dedup_rule_prompts();
+    let examples = input["decision_examples"].as_array().unwrap();
+    // An exact allowlist keeps production project names, URLs and paths out of
+    // the published examples without embedding private identifiers in tests.
+    let expected = [
+        "同一执行链路新版本移除旧确认流程：update_memory，说明旧确认流程已被移除，保留当前执行步骤。",
+        "同一导出脚本适配新版本模型参数：update_memory，融合最新参数与仍有效的导出步骤。",
+        "同一检索架构拍板从方案 A 改为方案 B：update_memory，用一句话交代方案 A 已被替代并写清方案 B，不将演进误作并行 create。",
+    ];
+    assert_eq!(examples.len(), expected.len());
+    for (actual, expected) in examples.iter().zip(expected) {
+        assert_eq!(actual.as_str(), Some(expected));
+        assert!(system.contains(expected));
+    }
+}
+
 #[tokio::test]
 async fn sqlite_rechecks_size_before_consuming_runs_and_preserves_legacy_history() -> Result<()> {
     use crate::{
