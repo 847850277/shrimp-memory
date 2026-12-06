@@ -392,7 +392,7 @@ fn memory_protocol_resource_definition() -> ResourceDefinition {
         uri: MEMORY_PROTOCOL_URI.to_string(),
         name: "memory_protocol".to_string(),
         title: Some("Shrimp Memory Protocol".to_string()),
-        description: "Agent-facing protocol guide for using shrimp-memory-rs MCP memory tools."
+        description: "Agent-facing protocol guide for using Shrimp Memory MCP memory tools."
             .to_string(),
         mime_type: Some("text/markdown".to_string()),
     }

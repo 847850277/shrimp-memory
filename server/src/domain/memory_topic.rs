@@ -29,6 +29,7 @@ pub(crate) struct MemoryTopic {
 }
 
 /// 按项目与归一化 topic_key 生成确定性话题 ID，便于重复归纳幂等复用。
+/// 历史命名空间前缀属于持久化 ID 协议，公开名称变更时必须保留。
 pub(crate) fn deterministic_memory_topic_id(project: &str, topic_key: &str) -> Uuid {
     let seed = format!(
         "shrimp-memory-rs/memory-topic/{}/{}",
@@ -64,7 +65,7 @@ pub(crate) fn normalize_topic_key(raw: &str) -> String {
     }
 }
 
-/// 从旧版 `scope_key`（例如 `project/shrimp-memory-rs/llm-backend/gcp-vertex-ai`）推导默认 topic_key。
+/// 从旧版 `scope_key`（例如 `project/shrimp-memory/llm-backend/gcp-vertex-ai`）推导默认 topic_key。
 pub(crate) fn derive_topic_key_from_scope_key(scope_key: &str) -> String {
     let segments = scope_key
         .split('/')
@@ -100,13 +101,18 @@ mod tests {
             "llm-backend-vertex-ai"
         );
         assert_eq!(
-            derive_topic_key_from_scope_key("project/shrimp-memory-rs/llm-backend/gcp-vertex-ai"),
+            derive_topic_key_from_scope_key("project/shrimp-memory/llm-backend/gcp-vertex-ai"),
             "llm-backend"
         );
         assert_eq!(
-            deterministic_memory_topic_id("shrimp-memory-rs", "llm-backend"),
-            deterministic_memory_topic_id("shrimp-memory-rs", "LLM Backend")
+            deterministic_memory_topic_id("shrimp-memory", "llm-backend"),
+            deterministic_memory_topic_id("shrimp-memory", "LLM Backend")
         );
+    }
+
+    #[test]
+    fn legacy_topic_uuid_survives_public_package_renames() {
+        // 已发布项目的兼容回归向量：项目输入与固定 UUID 都不能随品牌名改动。
         assert_eq!(
             deterministic_memory_topic_id(" Shrimp-Memory-RS ", "LLM Backend").to_string(),
             "c3e60b07-0814-52a6-93e0-d2fc93266eb1"

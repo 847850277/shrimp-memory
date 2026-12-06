@@ -3698,12 +3698,12 @@ mod tests {
         )];
         let top_tags = top_project_tags(std::slice::from_ref(&prompt_run), &prompt_run_tags, 3);
         let summary = summarize_project_focus(
-            "shrimp-memory-rs",
+            "shrimp-memory",
             &[prompt_run],
             Some(&PromptMemoryContext {
                 id: Uuid::new_v4(),
-                scope_key: "project/shrimp-memory-rs/dev/default".to_string(),
-                title: "shrimp-memory-rs 持续开发".to_string(),
+                scope_key: "project/shrimp-memory/dev/default".to_string(),
+                title: "shrimp-memory 持续开发".to_string(),
                 rationale: None,
             }),
             &[],
@@ -3711,7 +3711,7 @@ mod tests {
         );
 
         assert!(summary.contains("MCP"));
-        assert!(summary.contains("shrimp-memory-rs 持续开发"));
+        assert!(summary.contains("shrimp-memory 持续开发"));
     }
 
     #[test]
@@ -3750,7 +3750,7 @@ mod tests {
     #[test]
     fn similar_work_downweights_low_signal_url_terms() {
         let dns_run = build_prompt_run(
-            "shrimp-memory-rs 部署在 Docker 容器里，host.docker.internal DNS 解析失败",
+            "shrimp-memory 部署在 Docker 容器里，host.docker.internal DNS 解析失败",
             Some("建议改用容器服务名或 nginx 暴露地址。"),
         );
         let generic_url_run = build_prompt_run(
@@ -3856,7 +3856,7 @@ mod tests {
     #[test]
     fn project_focus_summary_stays_concise() {
         let summary = summarize_project_focus(
-            "shrimp-memory-rs",
+            "shrimp-memory",
             &[build_prompt_run(
                 "你去mcp 分批捞一下最近的200条数据，再分析一下要怎么搞好一点",
                 Some("很长很长的响应。工具调用13次：curl ..."),
@@ -3879,21 +3879,21 @@ mod tests {
     #[test]
     fn project_focus_mentions_active_prompt_memories_when_unbound() {
         let summary = summarize_project_focus(
-            "shrimp-memory-rs",
+            "shrimp-memory",
             &[build_prompt_run(
                 "继续优化召回层",
                 Some("接入 prompt_memories"),
             )],
             None,
             &[PromptMemoryRecallItem {
-                project: Some("shrimp-memory-rs".into()),
+                project: Some("shrimp-memory".into()),
                 id: Uuid::new_v4(),
                 topic_id: None,
                 topic_key: Some("memory".to_string()),
                 topic_title: Some("记忆召回".to_string()),
                 revision_no: 1,
                 status: "active".to_string(),
-                scope_key: "project/shrimp-memory-rs/memory/recall".to_string(),
+                scope_key: "project/shrimp-memory/memory/recall".to_string(),
                 title: "召回层优先使用归纳记忆".to_string(),
                 prompt: "完整记忆".into(),
                 prompt_summary: "召回时先看 prompt_memories，再看原始 runs。".to_string(),
@@ -4002,7 +4002,7 @@ mod tests {
     #[test]
     fn scores_similar_prompt_memory_from_summary_text() {
         let prompt_memory = build_prompt_memory(
-            "project/shrimp-memory-rs/memory/recall",
+            "project/shrimp-memory/memory/recall",
             "召回层接入 prompt_memories",
             "召回时优先返回 active prompt_memories 作为长期归纳，再返回原始 prompt_runs 作为证据。",
         );
@@ -4221,7 +4221,7 @@ mod tests {
             prompt_memory_id: None,
             source: "codex".to_string(),
             session_id: Some("session-1".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: request_text.to_string(),
             response_text: None,
             response_summary: response_summary.map(ToString::to_string),
@@ -4241,7 +4241,7 @@ mod tests {
             topic_id: None,
             revision_no: 1,
             scope_key: scope_key.to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             title: title.to_string(),
             prompt: prompt.to_string(),
             rationale: Some("测试用长期归纳".to_string()),
@@ -4265,7 +4265,7 @@ mod tests {
             id: Uuid::new_v4(),
             prompt_run_id,
             prompt_memory_id: None,
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             tag_type: tag_type.to_string(),
             tag_value: tag_value.to_string(),
             label: Some(label.to_string()),

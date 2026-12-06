@@ -49,6 +49,8 @@ impl<'a> SchemaBootstrap<'a> {
 
     // Normal restarts only read the catalog. If DDL is needed, serialize it
     // across instances and re-read the catalog after waiting for the lock.
+    // Keep the historical lock prefix so old and new binaries coordinate
+    // schema changes against the same existing database during upgrades.
     async fn acquire_migration_lock(&mut self) -> Result<()> {
         let row: Count = self
             .query(

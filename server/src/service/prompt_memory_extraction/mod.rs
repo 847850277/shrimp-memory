@@ -886,8 +886,8 @@ mod tests {
         let memory_id = Uuid::new_v4();
         let candidate = PromptMemoryCandidate {
             id: Uuid::new_v4(),
-            scope_key: "project/shrimp-memory-rs/memory/modeling".to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
+            scope_key: "project/shrimp-memory/memory/modeling".to_string(),
+            project: Some("shrimp-memory".to_string()),
             title: "提取频率改为 10 分钟".to_string(),
             prompt: "代码层面已将提取间隔从 30 分钟改为 10 分钟，本地单测通过。".to_string(),
             rationale: Some("多条 run 支持。".to_string()),
@@ -1059,7 +1059,7 @@ mod tests {
     #[test]
     fn normalizes_scope_key_for_prompt_memories_storage() {
         let raw_scope_key = format!(
-            "项目 / shrimp-memory-rs / {} / 自动归纳",
+            "项目 / shrimp-memory / {} / 自动归纳",
             "very-long-segment-".repeat(12)
         );
 
@@ -1074,9 +1074,9 @@ mod tests {
 
     #[test]
     fn default_scope_key_is_storage_safe() {
-        let scope_key = default_scope_key("Shrimp Memory RS / 中文项目");
+        let scope_key = default_scope_key("Shrimp Memory / 中文项目");
 
-        assert_eq!(scope_key, "project/shrimp-memory-rs/memory/auto");
+        assert_eq!(scope_key, "project/shrimp-memory/memory/auto");
         assert!(scope_key.len() <= 128);
     }
 
@@ -1127,7 +1127,7 @@ mod tests {
                 prompt: Some("自动归纳只绑定选中的证据。".to_string()),
                 rationale: Some("选中的 run/tag 同主题。".to_string()),
                 remark: None,
-                scope_key: Some("project/shrimp-memory-rs/memory/worker".to_string()),
+                scope_key: Some("project/shrimp-memory/memory/worker".to_string()),
                 confidence: Some(0.9),
                 selected_card_ids: None,
                 source_prompt_run_ids: Some(vec![selected_run_id]),
@@ -1181,7 +1181,7 @@ mod tests {
                 prompt: Some("digest_cards 只暴露摘要卡片。".to_string()),
                 rationale: Some("card ID 足够绑定来源。".to_string()),
                 remark: None,
-                scope_key: Some("project/shrimp-memory-rs/memory/digest-cards".to_string()),
+                scope_key: Some("project/shrimp-memory/memory/digest-cards".to_string()),
                 confidence: Some(0.88),
                 selected_card_ids: Some(vec![1]),
                 source_prompt_run_ids: None,
@@ -1340,7 +1340,7 @@ mod tests {
             prompt_memory_id: None,
             source: "test".to_string(),
             session_id: Some("session-1".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: request_text.to_string(),
             response_text: response_text.map(ToString::to_string),
             response_summary: response_summary.map(ToString::to_string),
@@ -1385,7 +1385,7 @@ mod tests {
             id,
             prompt_run_id,
             prompt_memory_id: None,
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             tag_type: tag_type.to_string(),
             tag_value: tag_value.to_string(),
             label: label.map(ToString::to_string),
@@ -1403,8 +1403,8 @@ mod tests {
             id,
             topic_id: None,
             revision_no: 1,
-            scope_key: "project/shrimp-memory-rs/memory/test".to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
+            scope_key: "project/shrimp-memory/memory/test".to_string(),
+            project: Some("shrimp-memory".to_string()),
             title: title.to_string(),
             prompt: prompt.to_string(),
             rationale: None,

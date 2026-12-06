@@ -92,7 +92,7 @@ SQLite is statically bundled via `rusqlite (bundled)` — **no Docker, MySQL, or
 ```bash
 cp .env.example .env
 # Edit .env and set OPENAI_API_KEY and OPENAI_MODEL (leave OPENAI_API_KEY empty for local Ollama/vLLM)
-cargo run -p shrimp-memory-rs
+cargo run -p shrimp-memory
 ```
 
 - Evolution Tree Console: `http://127.0.0.1:7879/`
@@ -129,6 +129,8 @@ cp server.env.example server.env
 # Edit server.env with MYSQL_URL, ADMIN_TOKEN, and LLM settings
 sh start.sh
 ```
+
+When upgrading an existing deployment, stop its previous service/container to release the port before starting the renamed `shrimp-memory` service. Preserve the existing environment configuration and database.
 
 - On an empty database, the server auto-creates all 7 tables in `utf8mb4_unicode_ci` (no physical foreign keys — links are application-managed with lookup and unique indexes). To initialize database and tables manually, run [docs/schema.mysql.sql](docs/schema.mysql.sql):
   ```bash
@@ -279,7 +281,7 @@ install -m 755 target/release/shrimp-memory-bin ~/.cargo/bin/shrimp-memory-bin
 ## 📁 Repository Layout
 
 ```text
-shrimp-memory-rs/
+shrimp-memory/
 ├── server/                 # Rust server (Salvo HTTP + MCP + Web Console + SQLite/MySQL storage & workers)
 ├── bin/                    # Capture hook CLI (Codex / Antigravity Stop Hooks)
 ├── prompts/                # MCP memory protocol and digest / extraction / dedup / topic refinement prompts

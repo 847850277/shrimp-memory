@@ -582,7 +582,7 @@ mod tests {
     #[test]
     fn resolves_project_from_git_worktree_commondir() {
         let root = temp_dir("worktree-commondir");
-        let repo = root.join("shrimp-memory-rs");
+        let repo = root.join("shrimp-memory");
         let git_wt_meta = repo.join(".git").join("worktrees").join("demo-worker");
         fs::create_dir_all(&git_wt_meta).unwrap();
         fs::write(git_wt_meta.join("commondir"), "../..\n").unwrap();
@@ -606,7 +606,7 @@ mod tests {
         assert_eq!(
             res,
             ProjectResolution {
-                project: Some("shrimp-memory-rs".to_string()),
+                project: Some("shrimp-memory".to_string()),
                 source: "git_worktree_commondir",
                 worktree_dir: Some(worktree.to_string_lossy().into_owned()),
                 git_repo_root: Some(repo.to_string_lossy().into_owned()),
@@ -694,8 +694,8 @@ mod tests {
     fn resolves_project_from_bare_repo_worktree_and_submodule_dot_git_file() {
         let root = temp_dir("bare-worktree-and-submodule");
 
-        // 1. Bare repo worktree: commondir points to `/.../shrimp-memory-rs.git`
-        let bare_repo = root.join("repos").join("shrimp-memory-rs.git");
+        // 1. Bare repo worktree: commondir points to `/.../shrimp-memory.git`
+        let bare_repo = root.join("repos").join("shrimp-memory.git");
         let bare_wt_gitdir = bare_repo.join("worktrees").join("wt-feature");
         let bare_wt = root.join("wt-feature");
         let bare_wt_nested = bare_wt.join("bin").join("src");
@@ -712,7 +712,7 @@ mod tests {
         assert_eq!(
             bare_res,
             ProjectResolution {
-                project: Some("shrimp-memory-rs".to_string()),
+                project: Some("shrimp-memory".to_string()),
                 source: "git_worktree_commondir",
                 worktree_dir: Some(bare_wt.to_string_lossy().into_owned()),
                 git_repo_root: Some(bare_repo.to_string_lossy().into_owned()),

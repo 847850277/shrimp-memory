@@ -311,7 +311,7 @@ async fn governance_transport_failure_keeps_sources_retryable_in_incremental_mod
 #[test]
 fn stage_one_minimal_v1_fields_are_sufficient_and_have_no_qualifier_dependencies() {
     let (runs, tags) = tagged_pool(3);
-    let response = json!({"selected_card_ids":[1,2,3],"title":"配置约定","prompt":"配置读取统一通过服务封装，调用方不自行拼装底层查询。","rationale":"后续新增配置读取入口时复用。","remark":"输入未提供参数名，不自行补全。","scope_key":"project/shrimp-memory-rs/config/access","confidence":0.9});
+    let response = json!({"selected_card_ids":[1,2,3],"title":"配置约定","prompt":"配置读取统一通过服务封装，调用方不自行拼装底层查询。","rationale":"后续新增配置读取入口时复用。","remark":"输入未提供参数名，不自行补全。","scope_key":"project/shrimp-memory/config/access","confidence":0.9});
     let PromptMemoryPoolExtraction::Create(card) = extract_test_selection(&runs, &tags, response).unwrap() else { panic!("minimal candidate"); };
     assert_eq!(card.source_prompt_run_ids.len(), 3);
     assert_eq!(card.source_prompt_run_tag_ids.len(), 3);

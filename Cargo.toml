@@ -5,4 +5,4 @@ resolver = "2"
 [workspace.package]
 license = "MIT"
 description = "Traceable project memory for AI agents, with MCP capture and recall"
-repository = "https://github.com/847850277/shrimp-memory-rs"
+repository = "https://github.com/847850277/shrimp-memory"

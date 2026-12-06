@@ -830,7 +830,7 @@ PROMPT_MEMORY_EXTRACT_JOB_ENABLED=true
 PROMPT_MEMORY_EXTRACT_JOB_FULL_SWEEP=true
 PROMPT_MEMORY_EXTRACT_JOB_INTERVAL_SECONDS=15
 PROMPT_MEMORY_EXTRACT_JOB_POOL_SIZE=24
-PROMPT_MEMORY_EXTRACT_JOB_PROJECT_FILTER=shrimp-memory-rs
+PROMPT_MEMORY_EXTRACT_JOB_PROJECT_FILTER=shrimp-memory
 ",
         );
 
@@ -842,7 +842,7 @@ PROMPT_MEMORY_EXTRACT_JOB_PROJECT_FILTER=shrimp-memory-rs
         assert!(extract.full_sweep);
         assert_eq!(extract.interval_seconds, 15);
         assert_eq!(extract.pool_size, 24);
-        assert_eq!(extract.project_filter.as_deref(), Some("shrimp-memory-rs"));
+        assert_eq!(extract.project_filter.as_deref(), Some("shrimp-memory"));
         assert!(!lifecycle.enabled);
     }
 

@@ -22,6 +22,7 @@ pub(crate) struct PromptMemorySource {
 }
 
 /// 按 `(prompt_memory_id, prompt_run_id)` 生成确定性关联 ID，保证重试幂等。
+/// 历史命名空间前缀须保持不变，以兼容已有线上来源关联 ID。
 pub(crate) fn deterministic_prompt_memory_source_id(
     prompt_memory_id: Uuid,
     prompt_run_id: Uuid,
@@ -39,5 +40,19 @@ pub(crate) fn normalize_source_relation_role(raw: &str) -> &'static str {
         "confirmation" | "confirm" | "merge" => "confirmation",
         "update" => "update",
         _ => "evidence",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_source_uuid_survives_public_package_renames() {
+        // 固定已发布算法的输出，防止重命名生成第二套来源关联 ID。
+        assert_eq!(
+            deterministic_prompt_memory_source_id(Uuid::from_u128(1), Uuid::from_u128(2)).to_string(),
+            "d2ce9977-da71-5439-86df-b425beff6035"
+        );
     }
 }

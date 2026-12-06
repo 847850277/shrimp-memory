@@ -2877,7 +2877,7 @@ mod tests {
             topic_id: None,
             revision_no: 1,
             scope_key: scope_key.to_string(),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             title: title.to_string(),
             prompt: prompt.to_string(),
             rationale: Some("Because".to_string()),
@@ -2898,7 +2898,7 @@ mod tests {
         let config = PromptMemoryExtractJobConfig {
             min_selected_runs: 5,
             pool_size: 16,
-            project_filter: Some("shrimp-memory-rs".to_string()),
+            project_filter: Some("shrimp-memory".to_string()),
             ..PromptMemoryExtractJobConfig::default()
         };
 
@@ -2914,7 +2914,7 @@ mod tests {
         let state = timeline_store.state.lock().unwrap();
         assert_eq!(
             state.last_extract_project_scan,
-            Some((5, Some("shrimp-memory-rs".to_string()), 64))
+            Some((5, Some("shrimp-memory".to_string()), 64))
         );
     }
 
@@ -2977,7 +2977,7 @@ mod tests {
             prompt_memory_id: None,
             source: "codex".to_string(),
             session_id: Some("session-1".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: "请帮我修复编译警告".to_string(),
             response_text: Some("我已经修复了编译警告".to_string()),
             response_summary: Some("修复了未使用导入和死代码 warning".to_string()),
@@ -3045,7 +3045,7 @@ mod tests {
             prompt_memory_id: None,
             source: "codex".to_string(),
             session_id: Some("session-idem".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: "原始请求内容".to_string(),
             response_text: Some("原始回复内容".to_string()),
             response_summary: Some("原始摘要".to_string()),
@@ -3096,7 +3096,7 @@ mod tests {
             prompt_memory_id: None,
             source: "codex".to_string(),
             session_id: Some("session-distinct".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: "第一条请求".to_string(),
             response_text: Some("第一条回复".to_string()),
             response_summary: None,
@@ -3193,7 +3193,7 @@ mod tests {
                     "id": fixed_id,
                     "source": "codex",
                     "session_id": "session-mcp-retry",
-                    "project": "shrimp-memory-rs",
+                    "project": "shrimp-memory",
                     "request_text": "first payload",
                     "response_text": "first response",
                     "metadata": { "tool_call_count": 5 }
@@ -3218,7 +3218,7 @@ mod tests {
                     "id": fixed_id,
                     "source": "codex",
                     "session_id": "session-mcp-retry",
-                    "project": "shrimp-memory-rs",
+                    "project": "shrimp-memory",
                     "request_text": "retried payload",
                     "response_text": "retried response",
                     "metadata": { "tool_call_count": 9 }
@@ -3321,7 +3321,7 @@ mod tests {
             id: Uuid::new_v4(),
             prompt_run_id: Uuid::new_v4(),
             prompt_memory_id: Some(Uuid::new_v4()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             tag_type: "intent".to_string(),
             tag_value: "debugging".to_string(),
             label: Some("调试排错".to_string()),
@@ -3350,14 +3350,14 @@ mod tests {
         let second_id = Uuid::new_v4();
         let mut first = sample_prompt_memory(
             first_id,
-            "project/shrimp-memory-rs/architecture/prompt-memory-modeling",
+            "project/shrimp-memory/architecture/prompt-memory-modeling",
             "Prompt Memory 与 Prompt Run 的概念区分",
             "prompt_memory 是长期开发上下文，prompt_run 是具体执行日志。",
         );
         first.created_at = base_time;
         let mut second = sample_prompt_memory(
             second_id,
-            "project/shrimp-memory-rs/data-model/prompt-run-memory-relation",
+            "project/shrimp-memory/data-model/prompt-run-memory-relation",
             "Prompt Run 与 Prompt Memory 的关联模型",
             "prompt_memory 是可复用资产，prompt_run 是执行实例日志，两者通过绑定关系关联。",
         );
@@ -3381,14 +3381,14 @@ mod tests {
         let new_id = Uuid::new_v4();
         let mut old_memory = sample_prompt_memory(
             old_id,
-            "project/shrimp-memory-rs/integration/http-api",
+            "project/shrimp-memory/integration/http-api",
             "HTTP API 集成方式",
             "外部客户端通过 REST API 写入和查询 prompt memories。",
         );
         old_memory.created_at = base_time;
         let mut candidate = sample_prompt_memory(
             new_id,
-            "project/shrimp-memory-rs/architecture/mcp-only",
+            "project/shrimp-memory/architecture/mcp-only",
             "MCP-only 暴露面",
             "当前对外能力统一走 MCP，REST/Web 路由不再作为公开入口。",
         );
@@ -3412,7 +3412,7 @@ mod tests {
                 &selection,
                 0.8,
                 "test-worker",
-                "shrimp-memory-rs",
+                "shrimp-memory",
             )
             .await
             .expect("apply lifecycle decision");

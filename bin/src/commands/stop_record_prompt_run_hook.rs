@@ -426,7 +426,7 @@ mod tests {
     #[test]
     fn prepares_full_payload_with_worktree_lineage_model_fallback_and_truncation_stats() {
         let root = temp_dir("full-payload");
-        let repo = root.join("shrimp-memory-rs");
+        let repo = root.join("shrimp-memory");
         let wt_meta = repo.join(".git").join("worktrees").join("worker-alpha");
         fs::create_dir_all(&wt_meta).unwrap();
         fs::write(wt_meta.join("commondir"), "../..\n").unwrap();
@@ -532,7 +532,7 @@ mod tests {
         let args = &prepared_trunc.arguments;
         let id = args["id"].as_str().unwrap();
         assert_eq!(id.len(), 36);
-        assert_eq!(args["project"], json!("shrimp-memory-rs"));
+        assert_eq!(args["project"], json!("shrimp-memory"));
         assert_eq!(args["outcome"], json!("success"));
         assert_eq!(args["duration_seconds"], json!(10.0));
 

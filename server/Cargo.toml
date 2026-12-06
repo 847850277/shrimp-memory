@@ -1,5 +1,5 @@
 [package]
-name = "shrimp-memory-rs"
+name = "shrimp-memory"
 version = "1.0.0"
 edition = "2021"
 license.workspace = true

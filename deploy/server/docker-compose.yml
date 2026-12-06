@@ -1,13 +1,13 @@
 services:
-  shrimp-memory-rs:
+  shrimp-memory:
     build:
       context: ../..
       dockerfile: deploy/server/Dockerfile
       args:
         RUST_BASE_IMAGE: "${RUST_BASE_IMAGE:-docker.m.daocloud.io/library/rust:1.89-bookworm}"
         RUNTIME_BASE_IMAGE: "${RUNTIME_BASE_IMAGE:-docker.m.daocloud.io/library/debian:bookworm-slim}"
-    image: shrimp-memory-rs:latest
-    container_name: shrimp-memory-rs
+    image: shrimp-memory:latest
+    container_name: shrimp-memory
     restart: unless-stopped
     ports:
       - "${SERVER_BIND_HOST:-127.0.0.1}:${SERVER_PORT:-7879}:7879"

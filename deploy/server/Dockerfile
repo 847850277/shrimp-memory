@@ -10,7 +10,7 @@ COPY prompts ./prompts
 COPY server ./server
 COPY bin ./bin
 
-RUN cargo build --locked --release -p shrimp-memory-rs
+RUN cargo build --locked --release -p shrimp-memory
 
 FROM ${RUNTIME_BASE_IMAGE}
 
@@ -21,6 +21,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY prompts ./prompts
-COPY --from=builder /app/target/release/shrimp-memory-rs /usr/local/bin/shrimp-memory-rs
+COPY --from=builder /app/target/release/shrimp-memory /usr/local/bin/shrimp-memory
 
-CMD ["shrimp-memory-rs"]
+CMD ["shrimp-memory"]

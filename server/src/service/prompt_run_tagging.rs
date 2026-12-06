@@ -786,7 +786,7 @@ mod tests {
     #[test]
     fn build_digest_user_prompt_preserves_scalar_and_lineage_metadata_with_large_tool_calls() {
         let huge_output = "x".repeat(2_048);
-        let long_command = format!("cargo test --offline --package shrimp-memory-rs {}", "a".repeat(200));
+        let long_command = format!("cargo test --offline --package shrimp-memory {}", "a".repeat(200));
         let long_args = format!("{{\"path\":\"/workspace/{}\"}}", "b".repeat(200));
         let tool_calls = (0..64)
             .map(|idx| {
@@ -887,7 +887,7 @@ mod tests {
             prompt_memory_id: None,
             source: "codex".to_string(),
             session_id: Some("session-large-metadata".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: "请优化 digest metadata 摘要".to_string(),
             response_text: Some("已完成优化".to_string()),
             response_summary: None,

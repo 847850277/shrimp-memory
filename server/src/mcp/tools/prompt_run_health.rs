@@ -706,7 +706,7 @@ mod tests {
     fn health_status_is_critical_for_missing_request() {
         let prompt_run = prompt_run("[missing captured user request]");
         let health = build_ingest_health(
-            "shrimp-memory-rs",
+            "shrimp-memory",
             50,
             &[prompt_run],
             &Default::default(),
@@ -726,7 +726,7 @@ mod tests {
             prompt_memory_id: None,
             source: "codex".to_string(),
             session_id: Some("session-1".to_string()),
-            project: Some("shrimp-memory-rs".to_string()),
+            project: Some("shrimp-memory".to_string()),
             request_text: request_text.to_string(),
             response_text: Some("response".to_string()),
             response_summary: Some("summary".to_string()),

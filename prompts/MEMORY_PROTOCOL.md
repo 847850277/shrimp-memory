@@ -1,10 +1,10 @@
 # MEMORY_PROTOCOL v2
 
-这份协议是 `shrimp-memory-rs` 暴露给 Agent 的使用说明。Agent 第一次连接 MCP 时，应先理解这份协议，再决定调用哪些 `memory_*` 工具。
+这份协议是 Shrimp Memory 暴露给 Agent 的使用说明。Agent 第一次连接 MCP 时，应先理解这份协议，再决定调用哪些 `memory_*` 工具。
 
 ## 目标
 
-`shrimp-memory-rs` 是面向项目持续演进的云端记忆服务。它不替代本地上下文窗口，而是把长期可复用的项目知识、知识更新、历史执行记录和分类证据沉淀到服务端，让 Codex、Antigravity、Copilot、IM 机器人或其他 Agent 都能通过同一组 MCP 工具召回。
+Shrimp Memory 是面向项目持续演进的云端记忆服务。它不替代本地上下文窗口，而是把长期可复用的项目知识、知识更新、历史执行记录和分类证据沉淀到服务端，让 Codex、Antigravity、Copilot、IM 机器人或其他 Agent 都能通过同一组 MCP 工具召回。
 
 当前对外只走 remote MCP：
 

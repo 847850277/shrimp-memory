@@ -458,7 +458,7 @@ impl TimelineReadStore for RecordingTimelineStore {
     }
 }
 
-pub(super) const PROJECT: &str = "shrimp-memory-rs";
+pub(super) const PROJECT: &str = "shrimp-memory";
 pub(super) fn uid(n: u128) -> Uuid {
     Uuid::from_u128(n)
 }

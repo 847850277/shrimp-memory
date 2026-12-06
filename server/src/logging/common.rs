@@ -2,7 +2,7 @@ use anyhow::Error;
 use tracing_subscriber::EnvFilter;
 
 /// 默认日志过滤规则。
-const DEFAULT_LOG_FILTER: &str = "info,shrimp_memory_rs=debug";
+const DEFAULT_LOG_FILTER: &str = "info,shrimp_memory=debug";
 
 /// 构造日志过滤器。
 ///

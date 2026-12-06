@@ -23,7 +23,7 @@ async fn extraction_creates_without_topics_then_updates_and_merges_only_within_p
     let db = Arc::new(SqliteStore::open(":memory:").await.unwrap());
     db.bootstrap().await.unwrap();
     let service = MemoryService::new(db.clone());
-    let project = "shrimp-memory-rs";
+    let project = "shrimp-memory";
     let job = build_prompt_memory_extract_job(project, &[], &Default::default(), Utc::now());
     let first = candidate(project);
     let id = first.id;

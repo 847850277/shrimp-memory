@@ -92,7 +92,7 @@ SQLite 通过 `rusqlite (bundled)` 静态编入二进制，运行时**无需安�
 ```bash
 cp .env.example .env
 # 编辑 .env，填写 OPENAI_API_KEY 和 OPENAI_MODEL（本机 Ollama / vLLM 可留空 API_KEY）
-cargo run -p shrimp-memory-rs
+cargo run -p shrimp-memory
 ```
 
 - 打开记忆控制台：`http://127.0.0.1:7879/`
@@ -129,6 +129,8 @@ cp server.env.example server.env
 # 编辑 server.env，填入 MYSQL_URL、ADMIN_TOKEN 与模型配置
 sh start.sh
 ```
+
+升级已有部署时，先停止旧服务/容器以释放端口，再启动统一命名的 `shrimp-memory` 服务；保留原有环境配置和数据库。
 
 - 已有空库时服务启动自动建立 7 张表并对齐 `utf8mb4_unicode_ci`（无物理外键，全由应用与索引维护）；如需手动初始化库表，直接执行统一脚本 [docs/schema.mysql.sql](docs/schema.mysql.sql)：
   ```bash
@@ -279,7 +281,7 @@ install -m 755 target/release/shrimp-memory-bin ~/.cargo/bin/shrimp-memory-bin
 ## 📁 仓库结构
 
 ```text
-shrimp-memory-rs/
+shrimp-memory/
 ├── server/                 # Rust 服务端（Salvo HTTP + MCP + Web 控制台 + SQLite/MySQL 存储与后台 Worker）
 ├── bin/                    # 客户端采集 CLI（Codex / Antigravity Stop Hook）
 ├── prompts/                # MCP 协议说明书与摘要 / 提取 / 去重 / Topic 提炼系统提示词
