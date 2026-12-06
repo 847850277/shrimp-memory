@@ -49,6 +49,10 @@ async fn main() -> Result<()> {
         config.prompt_memory_topic_jobs.clone(),
         config.prompt_run_digest.clone(),
     );
+    memory_service.start_prompt_memory_topic_consolidate_job_worker(
+        config.prompt_memory_topic_consolidate_jobs.clone(),
+        config.prompt_run_digest.clone(),
+    );
     memory_service.start_prompt_memory_lifecycle_job_worker(
         config.prompt_memory_lifecycle_jobs.clone(),
         config.prompt_run_digest.clone(),

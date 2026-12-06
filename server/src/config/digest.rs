@@ -84,6 +84,54 @@ pub struct PromptMemoryExtractJobConfig {
     pub project_filter: Option<String>,
 }
 
+/// Continuous review of the complete active project topic catalog.
+#[derive(Clone, Debug)]
+pub struct PromptMemoryTopicConsolidateJobConfig {
+    pub enabled: bool,
+    pub interval_seconds: u64,
+    pub min_topics: usize,
+}
+impl Default for PromptMemoryTopicConsolidateJobConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_seconds: 120,
+            min_topics: 2,
+        }
+    }
+}
+impl PromptMemoryTopicConsolidateJobConfig {
+    pub(crate) fn from_dotenv(source: &DotenvConfig) -> Result<Self> {
+        let defaults = Self::default();
+        let result = Self {
+            enabled: read_optional_bool(
+                source,
+                "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_ENABLED",
+                defaults.enabled,
+            )?,
+            interval_seconds: read_optional_u64(
+                source,
+                "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_INTERVAL_SECONDS",
+                defaults.interval_seconds,
+            )?,
+            min_topics: usize::try_from(read_optional_u64(
+                source,
+                "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_MIN_TOPICS",
+                defaults.min_topics as u64,
+            )?)?,
+        };
+        ensure!(
+            result.interval_seconds > 0,
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_INTERVAL_SECONDS must be positive"
+        );
+        ensure!(
+            result.min_topics > 0,
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_MIN_TOPICS must be positive"
+        );
+        Ok(result)
+    }
+}
+
 /// Independent classification of already extracted memory cards.
 #[derive(Clone, Debug)]
 pub struct PromptMemoryTopicJobConfig {
@@ -95,7 +143,7 @@ impl Default for PromptMemoryTopicJobConfig {
     fn default() -> Self {
         Self {
             enabled: true,
-            interval_seconds: 60,
+            interval_seconds: 30,
             batch_size: 20,
         }
     }
@@ -727,10 +775,36 @@ mod tests {
     static DOTENV_TEST_COUNTER: AtomicU64 = AtomicU64::new(0);
 
     #[test]
+    fn consolidation_defaults_and_overrides_are_independent() {
+        let defaults =
+            PromptMemoryTopicConsolidateJobConfig::from_dotenv(&dotenv_from("")).unwrap();
+        assert!(defaults.enabled);
+        assert_eq!((defaults.interval_seconds, defaults.min_topics), (120, 2));
+        let mut source = dotenv_from("PROMPT_MEMORY_TOPIC_JOB_ENABLED=false");
+        source.inherit_runtime_settings(|key| match key {
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_ENABLED" => Some("false".into()),
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_INTERVAL_SECONDS" => Some("240".into()),
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_MIN_TOPICS" => Some("3".into()),
+            _ => None,
+        });
+        let config = PromptMemoryTopicConsolidateJobConfig::from_dotenv(&source).unwrap();
+        assert!(!config.enabled);
+        assert_eq!((config.interval_seconds, config.min_topics), (240, 3));
+        for raw in [
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_ENABLED=maybe",
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_INTERVAL_SECONDS=0",
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_MIN_TOPICS=0",
+            "PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_MIN_TOPICS=-1",
+        ] {
+            assert!(PromptMemoryTopicConsolidateJobConfig::from_dotenv(&dotenv_from(raw)).is_err());
+        }
+    }
+
+    #[test]
     fn topic_job_defaults_environment_and_bounds_are_independent_of_extraction() {
         let defaults = PromptMemoryTopicJobConfig::from_dotenv(&dotenv_from("")).unwrap();
         assert!(defaults.enabled);
-        assert_eq!(defaults.interval_seconds, 60);
+        assert_eq!(defaults.interval_seconds, 30);
         assert_eq!(defaults.batch_size, 20);
         let mut source = dotenv_from("PROMPT_MEMORY_EXTRACT_JOB_ENABLED=false");
         source.inherit_runtime_settings(|key| match key {

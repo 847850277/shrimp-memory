@@ -2,6 +2,7 @@ mod extraction_sweep;
 mod governance;
 mod llm_client;
 mod prompt_memory_extraction;
+mod prompt_memory_topic_consolidate;
 mod prompt_memory_topic_refine;
 mod prompt_run_tagging;
 mod worker_timeout;
@@ -67,6 +68,7 @@ pub struct MemoryService {
     timeline_store: Arc<dyn TimelineWriteStore>,
     prompt_run_digest_generator: Arc<dyn PromptRunDigestGenerator>,
     prompt_run_digest_enabled: bool,
+    topic_project_locks: Arc<std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
 }
 
 /// 创建正式提示记忆后，对来源 run/tag 的回填绑定结果。
@@ -103,7 +105,17 @@ impl MemoryService {
             timeline_store,
             prompt_run_digest_generator,
             prompt_run_digest_enabled,
+            topic_project_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    fn topic_project_lock(&self, project: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.topic_project_locks
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(project.to_owned())
+            .or_default()
+            .clone()
     }
 
     pub async fn bootstrap(&self) -> Result<()> {
@@ -2111,6 +2123,7 @@ mod tests {
     mod project_boundaries;
     mod schema_slim;
     mod sqlite;
+    mod topic_consolidate;
     mod topic_refine;
     mod two_layer;
     mod worker_timeouts;
@@ -3186,6 +3199,7 @@ mod tests {
             },
             prompt_memory_extract_jobs: crate::config::PromptMemoryExtractJobConfig::default(),
             prompt_memory_topic_jobs: crate::config::PromptMemoryTopicJobConfig::default(),
+            prompt_memory_topic_consolidate_jobs: crate::config::PromptMemoryTopicConsolidateJobConfig::default(),
             prompt_memory_lifecycle_jobs: crate::config::PromptMemoryLifecycleJobConfig::default(),
         }
     }

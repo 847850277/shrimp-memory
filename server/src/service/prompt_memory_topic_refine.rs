@@ -51,8 +51,15 @@ impl MemoryTopicRefiner for PromptRunDigestConfig {
         let config = self
             .llm_config()
             .context("topic refinement requires an enabled LLM backend")?;
+        #[cfg(not(test))]
         let prompt = std::fs::read_to_string("prompts/prompt_memory_topic_refine.md")
             .context("loading independent topic refinement prompt")?;
+        #[cfg(test)]
+        let prompt = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../prompts/prompt_memory_topic_refine.md"
+        ))
+        .to_owned();
         let request = ChatCompletionRequest::with_max_tokens(
             config,
             vec![
@@ -264,6 +271,8 @@ impl MemoryService {
         batch_size: u64,
         refiner: &dyn MemoryTopicRefiner,
     ) -> Result<usize> {
+        let lock = self.topic_project_lock(project);
+        let _guard = lock.lock().await;
         let memories = with_worker_timeout(
             DB_OPERATION_TIMEOUT,
             "topic_refine load unclassified cards",

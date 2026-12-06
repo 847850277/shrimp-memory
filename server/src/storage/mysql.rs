@@ -2,6 +2,7 @@ mod console;
 mod governance;
 mod schema;
 mod topic_refine;
+mod topic_consolidate;
 use crate::domain::governance::{CurateMemory, MergeTopics, TopicMergeResult};
 use std::{collections::HashSet, future::Future, time::Duration};
 
@@ -559,6 +560,22 @@ impl TimelineWriteStore for MysqlStore {
     async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>> {
         self.fetch(MemoryTopicReadQuery::for_project_catalog(project))
             .await
+    }
+
+    async fn find_topic_consolidation_projects(&self) -> Result<Vec<String>> {
+        topic_consolidate::projects(&self.rb).await
+    }
+    async fn load_topic_snapshot(&self, project: &str) -> Result<super::TopicSnapshot> {
+        let tx = self.transaction().await?;
+        let (snapshot, _) = topic_consolidate::load(&tx, project, false).await?;
+        tx.commit().await?;
+        Ok(snapshot)
+    }
+    async fn apply_topic_consolidation(&self, plan: &super::TopicConsolidation) -> Result<()> {
+        let tx = self.transaction().await?;
+        topic_consolidate::apply(&tx, plan).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>> {

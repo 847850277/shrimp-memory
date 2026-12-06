@@ -4,6 +4,7 @@ mod jobs;
 mod read;
 mod rows;
 mod topic_refine;
+mod topic_consolidate;
 mod write;
 
 use std::{

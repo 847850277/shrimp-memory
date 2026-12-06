@@ -22,6 +22,8 @@ pub(crate) mod mapper;
 pub(crate) mod model;
 mod mysql;
 pub mod query;
+pub(crate) mod topic_consolidate;
+pub use topic_consolidate::{TopicConsolidation, TopicSnapshot};
 pub(crate) mod sqlite;
 
 use crate::domain::governance::{CurateMemory, MergeTopics, TopicMergeResult};
@@ -79,6 +81,15 @@ pub trait TimelineWriteStore: Send + Sync {
     /// Complete project catalog, including archived aliases needed to resolve merges.
     /// Unlike the display list, this must not truncate redirect chains.
     async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>>;
+    async fn find_topic_consolidation_projects(&self) -> Result<Vec<String>> {
+        anyhow::bail!("topic consolidation is unsupported by this store")
+    }
+    async fn load_topic_snapshot(&self, _project: &str) -> Result<TopicSnapshot> {
+        anyhow::bail!("topic consolidation is unsupported by this store")
+    }
+    async fn apply_topic_consolidation(&self, _plan: &TopicConsolidation) -> Result<()> {
+        anyhow::bail!("topic consolidation is unsupported by this store")
+    }
     async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>>;
     async fn find_unclassified_prompt_memories(
         &self,

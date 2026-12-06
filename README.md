@@ -54,6 +54,10 @@ flowchart LR
 
 `PROMPT_MEMORY_EXTRACT_CONCURRENCY` 控制跨项目并发，同项目始终互斥；`PROMPT_MEMORY_TOPIC_JOB_ENABLED`、`PROMPT_MEMORY_TOPIC_JOB_INTERVAL_SECONDS`、`PROMPT_MEMORY_TOPIC_JOB_BATCH_SIZE` 分别控制话题任务开关、间隔与批次。可选 `MCP_READ_ONLY=true` 仅开放查询工具并拒绝管理写入，后台 Worker 继续运行；接收 Hook 实时上报的生产服务保持 `false`。
 
+Topic 层由两个独立 Worker 持续维护：Worker 1 使用 [初始归类提示词](prompts/prompt_memory_topic_refine.md)，默认每 30 秒仅处理 `topic_id IS NULL` 的活跃卡片。Worker 2 使用 [二次提炼提示词](prompts/prompt_memory_topic_consolidate.md)，默认每 120 秒按项目公平轮询，将已有提炼 Topic 与新增 Topic 及其全部活跃卡片共同审视；产物仍是普通 Topic。`PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_ENABLED=true`、`PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_INTERVAL_SECONDS=120`、`PROMPT_MEMORY_TOPIC_CONSOLIDATE_JOB_MIN_TOPICS=2` 独立控制二次提炼。少于最小话题数或状态指纹未变时不调用 LLM；no-op 也把审视指纹存入 `memory_topics.metadata`，重启后仍可跳过。新增话题、卡片或归属变化会自动触发下一轮。
+
+二次提炼使用短编号 `1..N`，要求每张卡恰好覆盖一次；无效结果仅纠错重试一次，仍失败则不写入。目录完全相同只更新审视标记，否则在单事务内按快照 Topic ID 精确删除、创建并按 Memory ID 回填；保留复用键的确定性 ID 与创建时间，保留快照外新 Topic。两个 Topic Worker 共享项目互斥锁和全局 LLM 请求限流器，不修改卡片正文、版本、更新时间、元数据或 `prompt_memory_sources`，不新增或修改数据库表结构。
+
 | 资产层级 | 保存的内容 | 解决什么问题 |
 | --- | --- | --- |
 | **Topic 话题** | 项目内按 `topic_key` 标识的模块、架构或长期议题 | 避免零散记忆无处归档，支持跨话题合并与归档追溯 |

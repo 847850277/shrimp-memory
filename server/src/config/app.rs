@@ -2,8 +2,9 @@ use anyhow::Result;
 
 use super::{
     digest::{
-        PromptMemoryExtractJobConfig, PromptMemoryLifecycleJobConfig, PromptMemoryTopicJobConfig,
-        PromptRunDigestConfig, PromptRunDigestJobConfig,
+        PromptMemoryExtractJobConfig, PromptMemoryLifecycleJobConfig,
+        PromptMemoryTopicConsolidateJobConfig, PromptMemoryTopicJobConfig, PromptRunDigestConfig,
+        PromptRunDigestJobConfig,
     },
     dotenv::DotenvConfig,
     prompt_run_logging::PromptRunLogMode,
@@ -36,6 +37,7 @@ pub struct AppConfig {
     /// prompt_memory 生命周期治理任务配置。
     pub prompt_memory_lifecycle_jobs: PromptMemoryLifecycleJobConfig,
     pub prompt_memory_topic_jobs: PromptMemoryTopicJobConfig,
+    pub prompt_memory_topic_consolidate_jobs: PromptMemoryTopicConsolidateJobConfig,
 }
 
 impl AppConfig {
@@ -81,6 +83,8 @@ impl AppConfig {
             prompt_run_digest_jobs,
             prompt_memory_extract_jobs: PromptMemoryExtractJobConfig::from_dotenv(&source)?,
             prompt_memory_topic_jobs: PromptMemoryTopicJobConfig::from_dotenv(&source)?,
+            prompt_memory_topic_consolidate_jobs:
+                PromptMemoryTopicConsolidateJobConfig::from_dotenv(&source)?,
             prompt_memory_lifecycle_jobs: PromptMemoryLifecycleJobConfig::from_dotenv(&source)?,
         })
     }

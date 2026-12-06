@@ -7,7 +7,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{params, OptionalExtension};
 use uuid::Uuid;
 
-use super::{governance, jobs, limit, rows, timestamp, topic_refine, SqliteStore};
+use super::{governance, jobs, limit, rows, timestamp, topic_refine, topic_consolidate, SqliteStore};
 use crate::{
     domain::{
         governance::{CurateMemory, MergeTopics, TopicMergeResult},
@@ -88,6 +88,23 @@ impl TimelineWriteStore for SqliteStore {
     async fn find_memory_topics_for_project(&self, project: &str) -> Result<Vec<MemoryTopic>> {
         self.fetch(MemoryTopicReadQuery::for_project_catalog(project))
             .await
+    }
+
+    async fn find_topic_consolidation_projects(&self) -> Result<Vec<String>> {
+        self.run(|db| topic_consolidate::projects(db)).await
+    }
+    async fn load_topic_snapshot(&self, project: &str) -> Result<crate::storage::TopicSnapshot> {
+        let project = project.to_owned();
+        self.run(move |db| {
+            let tx = db.transaction()?;
+            let (snapshot, _) = topic_consolidate::load(&tx, &project)?;
+            tx.commit()?;
+            Ok(snapshot)
+        }).await
+    }
+    async fn apply_topic_consolidation(&self, plan: &crate::storage::TopicConsolidation) -> Result<()> {
+        let plan = plan.clone();
+        self.write(move |db| topic_consolidate::apply(db, &plan)).await
     }
 
     async fn find_unclassified_memory_projects(&self) -> Result<Vec<String>> {
