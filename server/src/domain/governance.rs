@@ -68,24 +68,11 @@ pub(crate) fn curated_topic_fields(
 }
 
 pub(crate) const STATUSES: &[&str] = &["active", "deprecated", "superseded", "rejected"];
-pub(crate) const VERIFICATIONS: &[&str] = &[
-    "verified_production",
-    "verified_local",
-    "deployed_unverified",
-    "implemented_local",
-    "planned",
-    "unknown",
-];
-pub(crate) const ENVIRONMENTS: &[&str] =
-    &["local", "staging", "production", "ci", "general", "unknown"];
-
 #[derive(Clone, Default, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CurateMemory {
     pub status: Option<String>,
     pub superseded_by: Option<Uuid>,
-    pub verification_status: Option<String>,
-    pub environment: Option<String>,
     pub remark: Option<String>,
     pub topic_key: Option<String>,
     pub topic_title: Option<String>,
@@ -93,26 +80,15 @@ pub(crate) struct CurateMemory {
 
 impl CurateMemory {
     pub fn validate(mut self, id: Uuid) -> Result<Self> {
-        if self.status.is_none()
-            && self.verification_status.is_none()
-            && self.environment.is_none()
-            && self.remark.is_none()
-            && self.topic_key.is_none()
-        {
+        if self.status.is_none() && self.remark.is_none() && self.topic_key.is_none() {
             return Err(invalid("请提供至少一个校准字段"));
         }
-        for (field, value, allowed) in [
-            ("status", self.status.as_deref(), STATUSES),
-            (
-                "verification_status",
-                self.verification_status.as_deref(),
-                VERIFICATIONS,
-            ),
-            ("environment", self.environment.as_deref(), ENVIRONMENTS),
-        ] {
-            if value.is_some_and(|v| !allowed.contains(&v)) {
-                return Err(invalid(&format!("{field} 取值无效")));
-            }
+        if self
+            .status
+            .as_deref()
+            .is_some_and(|v| !STATUSES.contains(&v))
+        {
+            return Err(invalid("status 取值无效"));
         }
         if self.superseded_by == Some(id)
             || (self.superseded_by.is_some() && self.status.as_deref() != Some("superseded"))
@@ -175,12 +151,6 @@ impl CurateMemory {
                 None
             };
             memory.status.clone_from(status);
-        }
-        if let Some(v) = &self.verification_status {
-            memory.verification_status.clone_from(v);
-        }
-        if let Some(v) = &self.environment {
-            memory.environment = Some(v.clone());
         }
         if let Some(v) = &self.remark {
             memory.remark = (!v.is_empty()).then(|| v.clone());

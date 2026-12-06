@@ -19,9 +19,6 @@ CREATE TABLE IF NOT EXISTS prompt_memories (
     id VARCHAR(36) PRIMARY KEY COMMENT '提示记忆主键',
     topic_id VARCHAR(36) NULL COMMENT '归属话题主键（memory_topics.id）',
     revision_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '原地更新乐观锁序号',
-    environment VARCHAR(64) NULL COMMENT '适用环境：local/staging/production/ci/general/unknown',
-    fact_time DATETIME(6) NULL COMMENT '事实发生时间',
-    verification_status VARCHAR(32) NOT NULL DEFAULT 'unknown' COMMENT '验证状态：planned/implemented_local/verified_local/deployed_unverified/verified_production/unknown',
     scope_key VARCHAR(128) NOT NULL COMMENT '记忆作用域标识',
     project VARCHAR(128) NULL COMMENT '所属项目',
     title VARCHAR(255) NOT NULL COMMENT '标题',
@@ -92,23 +89,6 @@ CREATE TABLE IF NOT EXISTS prompt_run_tags (
     KEY idx_prompt_run_tags_memory_type_value (prompt_memory_id, tag_type, tag_value, created_at),
     KEY idx_prompt_run_tags_type_value_created_at (tag_type, tag_value, created_at)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词执行记录分类标签表';
-
-CREATE TABLE IF NOT EXISTS prompt_memory_extract_cluster_freezes (
-    id VARCHAR(36) PRIMARY KEY COMMENT '冻结记录主键，按 cluster_fingerprint 确定性生成',
-    project VARCHAR(128) NOT NULL COMMENT '所属项目',
-    cluster_fingerprint VARCHAR(64) NOT NULL COMMENT '冻结主题簇指纹',
-    source_pool_fingerprint VARCHAR(64) NOT NULL COMMENT '触发冻结的候选池指纹',
-    frozen_run_ids JSON NOT NULL COMMENT '被冻结的小主题簇 prompt_run_id 列表',
-    reason_type VARCHAR(64) NOT NULL COMMENT '冻结原因类型，例如 below_min_selected_runs',
-    reason TEXT NULL COMMENT '冻结原因说明',
-    status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '冻结状态：active',
-    next_retry_at DATETIME(6) NOT NULL COMMENT '冻结到期时间，到期后不再过滤这组 run',
-    metadata JSON NOT NULL COMMENT '扩展元数据',
-    created_at DATETIME(6) NOT NULL COMMENT '业务创建时间',
-    updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-    KEY idx_prompt_memory_extract_cluster_freezes_fingerprint (cluster_fingerprint),
-    KEY idx_prompt_memory_extract_cluster_freezes_project_retry (project, status, next_retry_at, created_at)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='prompt_memory 自动归纳小主题簇冻结表';
 
 CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
     id VARCHAR(36) PRIMARY KEY COMMENT 'job 主键，按 pool_fingerprint 确定性生成',

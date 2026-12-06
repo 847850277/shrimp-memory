@@ -7,9 +7,6 @@
             id VARCHAR(36) PRIMARY KEY COMMENT '提示记忆主键',
             topic_id VARCHAR(36) NULL COMMENT '归属话题主键（memory_topics.id）',
             revision_no INT UNSIGNED NOT NULL DEFAULT 1,
-            environment VARCHAR(64) NULL COMMENT '适用环境：local/staging/production/ci/general/unknown',
-            fact_time DATETIME(6) NULL COMMENT '事实发生时间',
-            verification_status VARCHAR(32) NOT NULL DEFAULT 'unknown' COMMENT '验证状态：planned/implemented_local/verified_local/deployed_unverified/verified_production/unknown',
             scope_key VARCHAR(128) NOT NULL COMMENT '记忆作用域标识',
             project VARCHAR(128) NULL COMMENT '所属项目',
             title VARCHAR(255) NOT NULL COMMENT '标题',
@@ -29,16 +26,13 @@
     <!-- 幂等写入一条提示词记忆记录（任务重试不重复报错）。 -->
     <insert id="insert">
         INSERT INTO prompt_memories (
-            id, topic_id, revision_no, environment, fact_time, verification_status,
+            id, topic_id, revision_no,
             scope_key, project, title, prompt, rationale, remark, status, invalid_at,
             superseded_by, metadata, created_at, updated_at
         ) VALUES (
             #{args.id},
             #{args.topic_id},
             #{args.revision_no},
-            #{args.environment},
-            #{args.fact_time},
-            #{args.verification_status},
             #{args.scope_key},
             #{args.project},
             #{args.title},
@@ -69,12 +63,6 @@
         `id,
             topic_id,
             revision_no,
-            environment,
-            CASE
-                WHEN fact_time IS NULL THEN NULL
-                ELSE DATE_FORMAT(fact_time, '%Y-%m-%d %H:%i:%s.%f')
-            END AS fact_time,
-            verification_status,
             scope_key,
             project,
             title,

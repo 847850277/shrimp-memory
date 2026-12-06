@@ -3,7 +3,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::domain::{normalize_environment, normalize_verification_status, PromptMemory};
+use crate::domain::PromptMemory;
 
 use super::common::{
     format_mysql_datetime, parse_mysql_datetime_from_east8,
@@ -18,9 +18,6 @@ pub(crate) struct PromptMemoryInsertModel {
     id: String,
     topic_id: Option<String>,
     revision_no: u32,
-    environment: Option<String>,
-    fact_time: Option<String>,
-    verification_status: String,
     scope_key: String,
     project: Option<String>,
     title: String,
@@ -42,11 +39,6 @@ impl PromptMemoryInsertModel {
             id: prompt_memory.id.to_string(),
             topic_id: prompt_memory.topic_id.map(|value| value.to_string()),
             revision_no: prompt_memory.revision_no,
-            environment: normalize_environment(prompt_memory.environment.as_deref()),
-            fact_time: prompt_memory.fact_time.map(format_mysql_datetime),
-            verification_status: normalize_verification_status(Some(
-                &prompt_memory.verification_status,
-            )),
             scope_key: prompt_memory.scope_key.clone(),
             project: prompt_memory.project.clone(),
             title: prompt_memory.title.clone(),
@@ -131,12 +123,6 @@ pub(crate) struct PromptMemoryRowModel {
     #[serde(default)]
     topic_id: Option<String>,
     revision_no: u32,
-    #[serde(default)]
-    environment: Option<String>,
-    #[serde(default)]
-    fact_time: Option<String>,
-    #[serde(default = "default_verification_status")]
-    verification_status: String,
     scope_key: String,
     project: Option<String>,
     title: String,
@@ -149,10 +135,6 @@ pub(crate) struct PromptMemoryRowModel {
     metadata: String,
     created_at: String,
     updated_at: String,
-}
-
-fn default_verification_status() -> String {
-    "unknown".to_string()
 }
 
 impl PromptMemoryRowModel {
@@ -168,12 +150,6 @@ impl PromptMemoryRowModel {
             id,
             topic_id: parse_optional_uuid(self.topic_id.as_deref(), "prompt memory topic_id")?,
             revision_no: self.revision_no,
-            environment: normalize_environment(self.environment.as_deref()),
-            fact_time: parse_optional_mysql_datetime_from_east8(
-                self.fact_time.as_deref(),
-                "prompt memory fact_time",
-            )?,
-            verification_status: normalize_verification_status(Some(&self.verification_status)),
             scope_key: self.scope_key,
             project: self.project,
             title: self.title,
@@ -208,9 +184,6 @@ mod tests {
             id: "11111111-1111-4111-8111-111111111111".to_string(),
             topic_id: None,
             revision_no: 1,
-            environment: None,
-            fact_time: None,
-            verification_status: "unknown".to_string(),
             scope_key: "project/shrimp-memory-rs/test".to_string(),
             project: Some("shrimp-memory-rs".to_string()),
             title: "测试记忆".to_string(),

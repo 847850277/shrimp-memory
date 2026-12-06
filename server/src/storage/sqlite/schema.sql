@@ -10,21 +10,6 @@ CREATE TABLE IF NOT EXISTS memory_topics (
     updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now') || '000')
 );
 
-CREATE TABLE IF NOT EXISTS prompt_memory_extract_cluster_freezes (
-    id TEXT COLLATE NOCASE NOT NULL PRIMARY KEY,
-    project TEXT COLLATE NOCASE NOT NULL,
-    cluster_fingerprint TEXT COLLATE NOCASE NOT NULL,
-    source_pool_fingerprint TEXT COLLATE NOCASE NOT NULL,
-    frozen_run_ids TEXT NOT NULL,
-    reason_type TEXT COLLATE NOCASE NOT NULL,
-    reason TEXT,
-    status TEXT COLLATE NOCASE NOT NULL DEFAULT 'active',
-    next_retry_at TEXT NOT NULL,
-    metadata TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%d %H:%M:%f', 'now') || '000')
-);
-
 CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
     id TEXT COLLATE NOCASE NOT NULL PRIMARY KEY,
     project TEXT COLLATE NOCASE NOT NULL,
@@ -51,9 +36,6 @@ CREATE TABLE IF NOT EXISTS prompt_memories (
     id TEXT COLLATE NOCASE NOT NULL PRIMARY KEY,
     topic_id TEXT COLLATE NOCASE,
     revision_no INTEGER NOT NULL DEFAULT 1,
-    environment TEXT COLLATE NOCASE,
-    fact_time TEXT,
-    verification_status TEXT COLLATE NOCASE NOT NULL DEFAULT 'unknown',
     scope_key TEXT COLLATE NOCASE NOT NULL,
     project TEXT COLLATE NOCASE,
     title TEXT COLLATE NOCASE NOT NULL,
@@ -133,8 +115,6 @@ CREATE TABLE IF NOT EXISTS prompt_run_tags (
 CREATE INDEX IF NOT EXISTS idx_memory_topics_project_updated ON memory_topics (project, updated_at);
 CREATE INDEX IF NOT EXISTS idx_prompt_memories_project_status_updated_at ON prompt_memories (project, status, updated_at);
 CREATE INDEX IF NOT EXISTS idx_prompt_memories_project_topic_updated ON prompt_memories (project, topic_id, updated_at);
-CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_cluster_freezes_fingerprint ON prompt_memory_extract_cluster_freezes (cluster_fingerprint);
-CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_cluster_freezes_project_retry ON prompt_memory_extract_cluster_freezes (project, status, next_retry_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_jobs_fingerprint ON prompt_memory_extract_jobs (pool_fingerprint);
 CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_jobs_project_status ON prompt_memory_extract_jobs (project, status, created_at);
 CREATE INDEX IF NOT EXISTS idx_prompt_memory_extract_jobs_status_retry ON prompt_memory_extract_jobs (status, next_retry_at, created_at);

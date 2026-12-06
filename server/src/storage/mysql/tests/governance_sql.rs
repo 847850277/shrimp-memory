@@ -239,18 +239,17 @@ async fn curation_sql_locks_memory_and_only_changes_requested_fields() {
     let id = Uuid::new_v4();
     let db = RecordingExecutor::new(Ok(1), None);
     let mut edited = row(id, "active");
-    edited["verification_status"] = json!("verified_local");
+    edited["remark"] = json!("curated");
     db.replies.lock().unwrap().extend([
         rows(json!([{"id":id}])),
         rows(json!([row(id, "active")])),
         rows(json!([edited])),
     ]);
-    let patch: CurateMemory =
-        serde_json::from_value(json!({"verification_status":"verified_local"})).unwrap();
+    let patch: CurateMemory = serde_json::from_value(json!({"remark":"curated"})).unwrap();
     let result = governance::curate_in_transaction(&db, id, &patch)
         .await
         .unwrap();
-    assert_eq!(result.verification_status, "verified_local");
+    assert_eq!(result.remark.as_deref(), Some("curated"));
     let sql = db.statements.lock().unwrap();
     assert!(sql[0].0.ends_with("FOR UPDATE"));
     let writes: Vec<_> = sql
@@ -266,9 +265,9 @@ async fn curation_sql_locks_memory_and_only_changes_requested_fields() {
     assert_eq!(args[0], Value::Null);
     assert_eq!(args[1], Value::Bool(false));
     assert_eq!(args[3], Value::Bool(false));
-    assert_eq!(args[5], Value::from("verified_local"));
-    assert_eq!(args[7], Value::Bool(false));
-    assert_eq!(args[9], Value::Null);
+    assert_eq!(args[5], Value::Bool(true));
+    assert_eq!(args[6], Value::from("curated"));
+    assert_eq!(args[7], Value::Null);
 }
 
 #[tokio::test]

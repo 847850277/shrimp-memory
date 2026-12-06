@@ -129,9 +129,8 @@ impl TimelineWriteStore for SqliteStore {
 
     async fn insert_prompt_memory(&self, memory: &PromptMemory) -> Result<Option<Uuid>> {
         const SQL: &str = "INSERT INTO prompt_memories (
-            id, topic_id, revision_no, environment, fact_time,
-            verification_status, scope_key, project, title, prompt, rationale, remark, status, invalid_at, superseded_by, metadata, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            id, topic_id, revision_no, scope_key, project, title, prompt, rationale, remark, status, invalid_at, superseded_by, metadata, created_at, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET id = id
             RETURNING topic_id";
         let memory = memory.clone();
@@ -143,9 +142,6 @@ impl TimelineWriteStore for SqliteStore {
                     memory.id.to_string(),
                     topic.map(|v| v.to_string()),
                     memory.revision_no,
-                    normalize_environment(memory.environment.as_deref()),
-                    memory.fact_time.map(timestamp),
-                    normalize_verification_status(Some(&memory.verification_status)),
                     memory.scope_key,
                     memory.project,
                     memory.title,
@@ -186,16 +182,16 @@ impl TimelineWriteStore for SqliteStore {
             "confirmation"
         };
         self.write(move |db| {
-            let current = db.query_row("SELECT * FROM prompt_memories WHERE id=?",
+            let current = db.query_row(&format!("SELECT {} FROM prompt_memories WHERE id=?", rows::MEMORY_COLUMNS),
                 [expected.id.to_string()], rows::prompt_memory).optional()?.ok_or_else(|| anyhow::anyhow!("target memory missing"))?;
             anyhow::ensure!(current.revision_no == expected.revision_no && current.project == expected.project,
                 "revision conflict or project changed");
             let next = current.next_revision(candidate.as_ref())?;
             let changed = db.execute("UPDATE prompt_memories SET title=?, prompt=?, rationale=?, remark=?,
-                environment=?, fact_time=?, verification_status=?, metadata=?, revision_no=?, updated_at=?
+                metadata=?, revision_no=?, updated_at=?
                 WHERE id=? AND revision_no=? AND project IS ? AND status='active' AND invalid_at IS NULL",
-                params![next.title, next.prompt, next.rationale, next.remark, next.environment,
-                    next.fact_time.map(timestamp), next.verification_status, next.metadata.to_string(), next.revision_no,
+                params![next.title, next.prompt, next.rationale, next.remark,
+                    next.metadata.to_string(), next.revision_no,
                     timestamp(next.updated_at), expected.id.to_string(), expected.revision_no, expected.project])?;
             anyhow::ensure!(changed == 1, "revision conflict or target moved/inactive");
             for id in &run_ids {

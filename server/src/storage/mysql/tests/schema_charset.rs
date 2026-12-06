@@ -373,7 +373,7 @@ async fn a_partly_converted_pair_resumes_with_the_remaining_table() {
 }
 
 #[tokio::test]
-async fn all_eight_new_tables_have_explicit_charset_and_application_managed_links() {
+async fn all_seven_new_tables_have_explicit_charset_and_application_managed_links() {
     let db = SchemaDb::new(&[]);
     db.catalog.lock().unwrap().tables.clear();
     MysqlStore::bootstrap_schema(&db).await.unwrap();
@@ -416,8 +416,11 @@ async fn incremental_columns_on_imported_tables_precede_charset_conversion() {
         .iter()
         .filter(|s| s.contains(" ADD COLUMN ") && (s.contains(" VARCHAR(") || s.contains(" TEXT ")))
         .collect();
-    assert_eq!(string_adds.len(), 7);
+    assert_eq!(string_adds.len(), 5);
     for removed in [
+        "environment",
+        "fact_time",
+        "verification_status",
         "knowledge_series_id",
         "version_no",
         "previous_version_id",
@@ -448,6 +451,9 @@ async fn two_layer_mysql_ddl_and_bootstrap_never_restore_removed_columns() {
     let documented = include_str!("../../../../../docs/schema.mysql.sql");
     for text in [&ddl, documented] {
         for removed in [
+            "environment",
+            "fact_time",
+            "verification_status",
             "knowledge_series_id",
             "version_no",
             "previous_version_id",

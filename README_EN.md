@@ -60,7 +60,7 @@ flowchart LR
 | **Memory Card** | Complete knowledge, qualifiers, revision_no and updated_at | Updates one stable ID and keeps a bounded audit trail |
 | **Source Runs** | Original prompts, responses, one-line summaries, outcomes, and tags (many-to-many) | Lets you drill from any abstract memory straight back to the raw engineering turn |
 
-> **Recall Ranking**: Candidate memories combine recent context with parameterized SQL full-history keyword hits, then rank via BM25, tag overlap, and lightweight semantic similarity. Cards rank by semantic relevance and `updated_at`; environment, fact time, and verification tier do not boost recall scores.
+> **Recall Ranking**: Candidate memories combine recent context with parameterized SQL full-history keyword hits, then rank via BM25, tag overlap, and lightweight semantic similarity. Cards rank by semantic relevance and `updated_at`.
 
 ---
 
@@ -117,6 +117,8 @@ docker compose up -d
   ```
   Then point each machine's MCP client to `http://127.0.0.1:7879/mcp`.
 
+`prompt_memories` has 15 columns: the original card fields plus `topic_id` and `revision_no`. Existing databases with the three retired columns remain compatible; startup never drops their columns or tables. See the [explicit migration guide](docs/memory-schema-migration.md).
+
 ### Option 3: External MySQL (Standalone Docker Deployment)
 
 For an existing MySQL 8.x instance, deploy from `deploy/server/`:
@@ -128,7 +130,7 @@ cp server.env.example server.env
 sh start.sh
 ```
 
-- On an empty database, the server auto-creates all 8 tables in `utf8mb4_unicode_ci` (no physical foreign keys — links are application-managed with lookup and unique indexes). To initialize database and tables manually, run [docs/schema.mysql.sql](docs/schema.mysql.sql):
+- On an empty database, the server auto-creates all 7 tables in `utf8mb4_unicode_ci` (no physical foreign keys — links are application-managed with lookup and unique indexes). To initialize database and tables manually, run [docs/schema.mysql.sql](docs/schema.mysql.sql):
   ```bash
   mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
@@ -282,7 +284,7 @@ shrimp-memory-rs/
 ├── bin/                    # Capture hook CLI (Codex / Antigravity Stop Hooks)
 ├── prompts/                # MCP memory protocol and digest / extraction / dedup / topic refinement prompts
 ├── docs/
-│   └── schema.mysql.sql    # Eight-table DDL for an explicitly selected MySQL 8.x database
+│   └── schema.mysql.sql    # Seven-table DDL for an explicitly selected MySQL 8.x database
 ├── deploy/server/          # Standalone external-MySQL Docker deployment & Dockerfile
 ├── compose.yaml            # Root quickstart Docker Compose (MySQL 8.4 + Server)
 └── LICENSE                 # MIT License

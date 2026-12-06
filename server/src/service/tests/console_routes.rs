@@ -294,7 +294,7 @@ async fn writes_require_configured_token_and_share_governance_with_mcp() {
     let allowed = [("x-admin-token", "test-console")];
     let unknown=protected.json(Method::POST,"/api/v1/topics/merge",Some(json!({"project":PROJECT,"source_topic_keys":["missing"],"target_topic_key":"unused"})),&allowed,StatusCode::NOT_FOUND).await;
     assert!(unknown["error"].is_string());
-    let update = json!({"name":"memory_curate_prompt_memory","arguments":{"prompt_memory_id":uid(2),"environment":"staging","verification_status":"verified_local"}});
+    let update = json!({"name":"memory_curate_prompt_memory","arguments":{"prompt_memory_id":uid(2),"remark":"人工确认"}});
     protected
         .rpc("tools/call", update.clone(), &[], StatusCode::UNAUTHORIZED)
         .await;
@@ -302,8 +302,8 @@ async fn writes_require_configured_token_and_share_governance_with_mcp() {
         .rpc("tools/call", update, &allowed, StatusCode::OK)
         .await;
     assert_eq!(
-        result["result"]["structuredContent"]["memory"]["verification_status"],
-        "verified_local"
+        result["result"]["structuredContent"]["memory"]["remark"],
+        "人工确认"
     );
     let merge_call = json!({"name":"memory_merge_topics","arguments":merge});
     protected
@@ -397,4 +397,46 @@ async fn original_mcp_transport_and_tools_keep_their_contract_with_admin_enabled
             StatusCode::BAD_REQUEST,
         )
         .await;
+}
+
+#[tokio::test]
+async fn retired_memory_qualifiers_are_absent_and_rejected_by_both_transports() {
+    let routes = Routes::new(&fixture(), Some("test-console"));
+    let auth = [("x-admin-token", "test-console")];
+    let tools = routes
+        .rpc("tools/list", json!({}), &[], StatusCode::OK)
+        .await;
+    let definition = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["name"] == "memory_curate_prompt_memory")
+        .unwrap();
+    for field in ["environment", "fact_time", "verification_status"] {
+        assert!(definition["inputSchema"]["properties"].get(field).is_none());
+        let mut patch = json!({"remark":"must not be applied"});
+        patch[field] = json!("legacy value");
+        routes
+            .json(
+                Method::POST,
+                &format!("/api/v1/memories/{}/curate", uid(1)),
+                Some(patch.clone()),
+                &auth,
+                StatusCode::BAD_REQUEST,
+            )
+            .await;
+        patch["prompt_memory_id"] = json!(uid(1));
+        let reply = routes
+            .rpc(
+                "tools/call",
+                json!({"name":"memory_curate_prompt_memory","arguments":patch}),
+                &auth,
+                StatusCode::OK,
+            )
+            .await;
+        assert!(
+            reply.get("error").is_some() || reply["result"]["isError"] == true,
+            "retired field accepted: {reply}"
+        );
+    }
 }

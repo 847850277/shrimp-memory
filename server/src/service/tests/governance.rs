@@ -493,10 +493,8 @@ pub(super) fn fixture() -> Arc<RecordingTimelineStore> {
         m.topic_id = Some(topic_id);
         if n == 2 {
             m.revision_no = 2;
-            m.verification_status = "verified_production".into();
         } else if n == 3 {
             m.revision_no = 19;
-            m.verification_status = "verified_local".into();
         } else if n == 4 {
             m.status = "deprecated".into();
             m.invalid_at = Some(Utc::now());
@@ -558,8 +556,6 @@ async fn manual_curation_is_partial_idempotent_and_validates_replacements() {
     for v in [
         json!({}),
         json!({"status":"expired"}),
-        json!({"environment":"typo"}),
-        json!({"verification_status":"typo"}),
         json!({"topic_title":"缺少话题键"}),
         json!({"topic_key":"---"}),
         json!({"status":"active","superseded_by":uid(2)}),
@@ -572,7 +568,7 @@ async fn manual_curation_is_partial_idempotent_and_validates_replacements() {
     }
     let edit = patch(
         json!({"status":"superseded","superseded_by":uid(2),"remark":"人工核验",
-        "verification_status":"verified_production","environment":"production","topic_key":"Edge API","topic_title":"接口层"}),
+        "topic_key":"Edge API","topic_title":"接口层"}),
     );
     let first = svc
         .curate_prompt_memory(uid(1), edit.clone())
@@ -594,8 +590,6 @@ async fn manual_curation_is_partial_idempotent_and_validates_replacements() {
         assert_eq!(changed.invalid_at.is_none(), status == "active");
         assert_eq!(changed.superseded_by, None);
         assert_eq!(changed.status, status);
-        assert_eq!(changed.environment.as_deref(), Some("production"));
-        assert_eq!(changed.verification_status, "verified_production");
         assert_eq!(changed.remark.as_deref(), Some("人工核验"));
         assert_eq!(changed.prompt, "quartzsocket latency");
     }
@@ -706,24 +700,13 @@ async fn recall_ranks_semantic_relevance_and_activity_without_legacy_qualifiers(
     assert!(!why.contains("版本") && !why.contains("线上验证"));
     {
         let mut s = store.state.lock().unwrap();
-        for (i, status) in [
-            "planned",
-            "implemented_local",
-            "deployed_unverified",
-            "verified_local",
-            "verified_production",
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for i in 0..5 {
             let mut m = sample_prompt_memory(
                 uid(100 + i as u128),
                 "project/demo/ledger",
                 "crystalledger",
                 "crystalledger",
             );
-            m.verification_status = status.into();
-            m.environment = Some(format!("legacy-only-environment-{i}"));
             m.updated_at = Utc::now() - ChronoDuration::days(i as i64);
             s.saved_prompt_memories.push(m);
         }
@@ -738,8 +721,14 @@ async fn recall_ranks_semantic_relevance_and_activity_without_legacy_qualifiers(
         .structured_content
         .unwrap();
     let hits = result["similar_prompt_memories"].as_array().unwrap();
-    let order: Vec<_> = hits.iter().map(|h| h["prompt_memory"]["id"].clone()).collect();
-    assert_eq!(order, (100..105).map(|id| json!(uid(id))).collect::<Vec<_>>());
+    let order: Vec<_> = hits
+        .iter()
+        .map(|h| h["prompt_memory"]["id"].clone())
+        .collect();
+    assert_eq!(
+        order,
+        (100..105).map(|id| json!(uid(id))).collect::<Vec<_>>()
+    );
     for h in hits {
         for field in ["environment", "fact_time", "verification_status"] {
             assert!(h["prompt_memory"].get(field).is_none());

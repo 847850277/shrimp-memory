@@ -17,10 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     config::{LlmDigestConfig, PromptMemoryExtractJobConfig, PromptRunDigestConfig},
-    domain::{
-        PromptMemory, PromptMemoryCandidate,
-        PromptRun, PromptRunTag,
-    },
+    domain::{PromptMemory, PromptMemoryCandidate, PromptRun, PromptRunTag},
 };
 
 use super::llm_client::{
@@ -1406,9 +1403,6 @@ mod tests {
             id,
             topic_id: None,
             revision_no: 1,
-            environment: Some("production".to_string()),
-            fact_time: Some(Utc::now()),
-            verification_status: "verified_production".to_string(),
             scope_key: "project/shrimp-memory-rs/memory/test".to_string(),
             project: Some("shrimp-memory-rs".to_string()),
             title: title.to_string(),

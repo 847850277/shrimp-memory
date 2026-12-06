@@ -104,12 +104,13 @@ pub(super) fn topics(db: &Connection, q: &MemoryTopicReadQuery) -> Result<Vec<Me
 }
 
 pub(super) fn memories(db: &Connection, q: &PromptMemoryReadQuery) -> Result<Vec<PromptMemory>> {
+    let columns = rows::memory_columns("m");
     let from = if q.topic_key.is_some() {
-        "SELECT m.* FROM prompt_memories m LEFT JOIN memory_topics t ON t.id=m.topic_id AND t.project=m.project AND t.status='active'"
+        format!("SELECT {columns} FROM prompt_memories m LEFT JOIN memory_topics t ON t.id=m.topic_id AND t.project=m.project AND t.status='active'")
     } else {
-        "SELECT m.* FROM prompt_memories m"
+        format!("SELECT {columns} FROM prompt_memories m")
     };
-    let mut s = Select::new(from);
+    let mut s = Select::new(&from);
     s.eq("m.id", &q.id);
     s.eq("m.topic_id", &q.topic_id);
     s.eq("m.scope_key", &q.scope_key);
@@ -213,6 +214,7 @@ fn like_pattern(term: &str) -> String {
 }
 
 fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<PromptMemory>> {
+    let columns = rows::memory_columns("m");
     let mut active = Select::new("SELECT id, project, updated_at FROM prompt_memories");
     active
         .sql
@@ -227,7 +229,7 @@ fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<PromptMemory>> {
     let count = active.bind(limit(q.limit));
     if q.context_order {
         sql.push_str(&format!(
-            "SELECT m.* FROM active a JOIN prompt_memories m ON m.id=a.id
+            "SELECT {columns} FROM active a JOIN prompt_memories m ON m.id=a.id
             {id_filter} ORDER BY a.updated_at DESC, a.id DESC LIMIT {count}"
         ));
     } else {
@@ -254,7 +256,7 @@ fn recall(db: &Connection, q: &RecallMemoryQuery) -> Result<Vec<PromptMemory>> {
             candidates.push_str(" UNION SELECT id FROM hits");
         }
         sql.push_str(&format!(
-            " SELECT m.* FROM ({candidates}) c JOIN active a ON c.id=a.id
+            " SELECT {columns} FROM ({candidates}) c JOIN active a ON c.id=a.id
             JOIN prompt_memories m ON m.id=a.id ORDER BY a.updated_at DESC,a.id DESC"
         ));
     }

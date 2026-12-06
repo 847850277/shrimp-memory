@@ -53,7 +53,6 @@ async fn topic_groups_keep_the_best_memory_first_and_drop_unrelated_tail_cards()
         for m in &mut s.saved_prompt_memories {
             if m.id == uid(1) {
                 m.updated_at = Utc::now() - ChronoDuration::days(300);
-                m.verification_status = "unknown".into();
             } else if m.id == uid(3) {
                 m.prompt = "quartzsocket".into();
                 m.updated_at = Utc::now();
@@ -69,12 +68,19 @@ async fn topic_groups_keep_the_best_memory_first_and_drop_unrelated_tail_cards()
         &store,
         "memory_find_similar_work",
         json!({"project":PROJECT,"query":"quartzsocket latency","result_limit":10}),
-    ).await;
+    )
+    .await;
     let topics = result["matched_topics"].as_array().unwrap();
     assert_eq!(topics[0]["topic_key"], "transport");
     assert_eq!(topics[0]["memories"][0]["id"], json!(uid(1)));
-    assert_eq!(result["similar_prompt_memories"][0]["prompt_memory"]["id"], json!(uid(1)));
-    assert!(!result["similar_prompt_memories"].as_array().unwrap().iter()
+    assert_eq!(
+        result["similar_prompt_memories"][0]["prompt_memory"]["id"],
+        json!(uid(1))
+    );
+    assert!(!result["similar_prompt_memories"]
+        .as_array()
+        .unwrap()
+        .iter()
         .any(|m| m["prompt_memory"]["id"] == json!(uid(4))));
     assert_eq!(topics[1]["topic_key"], "client");
 }

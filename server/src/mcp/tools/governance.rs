@@ -1,14 +1,13 @@
 use std::sync::Arc;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use async_trait::async_trait;
-use serde::Deserialize;
 use serde_json::{json, Value};
 use uuid::Uuid;
 
 use super::{common::*, McpTool};
 use crate::{
-    domain::governance::{CurateMemory, MergeTopics, ENVIRONMENTS, STATUSES, VERIFICATIONS},
+    domain::governance::{CurateMemory, MergeTopics, STATUSES},
     mcp::protocol::{CallToolResult, ToolAnnotations, ToolDefinition},
     web::AppState,
 };
@@ -27,25 +26,17 @@ fn governance_annotations() -> ToolAnnotations {
     }
 }
 
-#[derive(Deserialize)]
-struct CurateCall {
-    prompt_memory_id: Uuid,
-    #[serde(flatten)]
-    patch: CurateMemory,
-}
-
 #[async_trait]
 impl McpTool for CurateMemoryTool {
     fn definition(&self) -> ToolDefinition {
         tool_definition(
             CURATE,
             "校准单条记忆",
-            "按 ID 修订生命周期、适用条件、备注或话题归属。省略字段保留原值。",
+            "按 ID 修订生命周期、备注或话题归属。省略字段保留原值。",
             object_schema(
                 json!({
                     "prompt_memory_id":{"type":"string","format":"uuid"},
                     "status":{"type":"string","enum":STATUSES}, "superseded_by":{"type":"string","format":"uuid"},
-                    "verification_status":{"type":"string","enum":VERIFICATIONS}, "environment":{"type":"string","enum":ENVIRONMENTS},
                     "remark":{"type":"string"}, "topic_key":{"type":"string"}, "topic_title":{"type":"string"}
                 }),
                 &["prompt_memory_id"],
@@ -56,11 +47,15 @@ impl McpTool for CurateMemoryTool {
     }
 
     async fn call(&self, state: Arc<AppState>, arguments: Option<Value>) -> Result<CallToolResult> {
-        let args: CurateCall = decode_arguments(arguments)?;
-        let memory = state
-            .memory_service
-            .curate_prompt_memory(args.prompt_memory_id, args.patch)
-            .await?;
+        // Deserialize the patch directly: flattening it bypasses its
+        // deny_unknown_fields contract and would silently accept retired fields.
+        let mut args: serde_json::Map<String, Value> = decode_arguments(arguments)?;
+        let id: Uuid = serde_json::from_value(
+            args.remove("prompt_memory_id")
+                .context("missing prompt_memory_id")?,
+        )?;
+        let patch: CurateMemory = serde_json::from_value(Value::Object(args))?;
+        let memory = state.memory_service.curate_prompt_memory(id, patch).await?;
         success_result("已校准记忆", json!({"memory": memory}))
     }
 }

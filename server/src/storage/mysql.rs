@@ -29,9 +29,8 @@ use crate::{
 };
 
 use super::mapper::{
-    MemoryTopicMapper, PromptMemoryExtractClusterFreezeMapper, PromptMemoryExtractJobMapper,
-    PromptMemoryMapper, PromptMemorySourceMapper, PromptRunDigestJobMapper, PromptRunMapper,
-    PromptRunTagMapper,
+    MemoryTopicMapper, PromptMemoryExtractJobMapper, PromptMemoryMapper, PromptMemorySourceMapper,
+    PromptRunDigestJobMapper, PromptRunMapper, PromptRunTagMapper,
 };
 use super::model::{
     MemoryTopicUpsertModel, PromptMemoryActiveProjectScanModel, PromptMemoryExtractJobClaimModel,
@@ -245,27 +244,6 @@ impl MysqlStore {
         ).await?;
         schema.ensure_column_exists(
             "prompt_memories",
-            "environment",
-            "ALTER TABLE prompt_memories ADD COLUMN environment VARCHAR(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '适用环境：local/staging/production/ci/general/unknown' AFTER topic_id",
-        )
-        .await
-        .context("failed to ensure prompt_memories.environment column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "fact_time",
-            "ALTER TABLE prompt_memories ADD COLUMN fact_time DATETIME(6) NULL COMMENT '事实发生时间' AFTER environment",
-        )
-        .await
-        .context("failed to ensure prompt_memories.fact_time column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "verification_status",
-            "ALTER TABLE prompt_memories ADD COLUMN verification_status VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'unknown' COMMENT '验证状态' AFTER fact_time",
-        )
-        .await
-        .context("failed to ensure prompt_memories.verification_status column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
             "remark",
             "ALTER TABLE prompt_memories ADD COLUMN remark TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '备注' AFTER rationale",
         )
@@ -440,32 +418,6 @@ impl MysqlStore {
         )
         .await
         .context("failed to ensure prompt_run_tags type value index")?;
-        if !existing.contains("prompt_memory_extract_cluster_freezes") {
-            PromptMemoryExtractClusterFreezeMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_memory_extract_cluster_freezes table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_memory_extract_cluster_freezes",
-                "ALTER TABLE prompt_memory_extract_cluster_freezes ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_memory_extract_cluster_freezes primary key")?;
-        schema.ensure_index_exists(
-            "prompt_memory_extract_cluster_freezes",
-            "idx_prompt_memory_extract_cluster_freezes_fingerprint",
-            "ALTER TABLE prompt_memory_extract_cluster_freezes ADD INDEX idx_prompt_memory_extract_cluster_freezes_fingerprint (cluster_fingerprint)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_extract_cluster_freezes fingerprint index")?;
-        schema.ensure_index_exists(
-            "prompt_memory_extract_cluster_freezes",
-            "idx_prompt_memory_extract_cluster_freezes_project_retry",
-            "ALTER TABLE prompt_memory_extract_cluster_freezes ADD INDEX idx_prompt_memory_extract_cluster_freezes_project_retry (project, status, next_retry_at, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_extract_cluster_freezes project retry index")?;
         if !existing.contains("prompt_memory_extract_jobs") {
             PromptMemoryExtractJobMapper::bootstrap(db)
                 .await

@@ -5,6 +5,17 @@ use uuid::Uuid;
 
 use crate::domain::*;
 
+// Explicit projections keep reads independent of retired columns in existing databases.
+pub(super) const MEMORY_COLUMNS: &str = "id,topic_id,revision_no,scope_key,project,title,prompt,rationale,remark,status,invalid_at,superseded_by,metadata,created_at,updated_at";
+
+pub(super) fn memory_columns(alias: &str) -> String {
+    MEMORY_COLUMNS
+        .split(',')
+        .map(|column| format!("{alias}.{column}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 fn optional_parsed<T: FromStr>(row: &Row<'_>, column: &str) -> rusqlite::Result<Option<T>>
 where
     T::Err: std::error::Error + Send + Sync + 'static,
@@ -48,11 +59,6 @@ pub(super) fn prompt_memory(r: &Row<'_>) -> rusqlite::Result<PromptMemory> {
         topic_id: optional_parsed(r, "topic_id")?,
         revision_no: r.get::<_, u32>("revision_no")?.max(1),
         updated_at: r.get("updated_at")?,
-        environment: normalize_environment(r.get::<_, Option<String>>("environment")?.as_deref()),
-        fact_time: r.get("fact_time")?,
-        verification_status: normalize_verification_status(Some(
-            &r.get::<_, String>("verification_status")?,
-        )),
         scope_key: r.get("scope_key")?,
         project: r.get("project")?,
         title: r.get("title")?,

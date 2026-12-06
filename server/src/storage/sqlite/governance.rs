@@ -76,18 +76,22 @@ fn activate_topic(
 }
 
 pub(super) fn curate(db: &Connection, id: Uuid, patch: CurateMemory) -> Result<PromptMemory> {
-    const SQL: &str = "UPDATE prompt_memories SET
+    let sql = format!(
+        "UPDATE prompt_memories SET
         status = coalesce(:status, status),
         invalid_at = CASE WHEN :status IS NULL THEN invalid_at ELSE :invalid_at END,
         superseded_by = CASE WHEN :status IS NULL THEN superseded_by ELSE :replacement END,
-        verification_status = coalesce(:verification, verification_status),
-        environment = coalesce(:environment, environment),
         remark = CASE WHEN :set_remark THEN :remark ELSE remark END,
         topic_id = coalesce(:topic, topic_id), revision_no = revision_no + 1, updated_at = utc_now()
-        WHERE id = :id RETURNING *";
+        WHERE id = :id RETURNING {}",
+        rows::MEMORY_COLUMNS
+    );
     let get = |id: Uuid| {
         db.query_row(
-            "SELECT * FROM prompt_memories WHERE id = ?",
+            &format!(
+                "SELECT {} FROM prompt_memories WHERE id = ?",
+                rows::MEMORY_COLUMNS
+            ),
             [id.to_string()],
             rows::prompt_memory,
         )
@@ -111,13 +115,11 @@ pub(super) fn curate(db: &Connection, id: Uuid, patch: CurateMemory) -> Result<P
         .transpose()?;
     patch.apply(&mut memory, topic, Utc::now());
     Ok(db.query_row(
-        SQL,
+        &sql,
         named_params! {
             ":status": patch.status,
             ":invalid_at": memory.invalid_at.map(timestamp),
             ":replacement": memory.superseded_by.map(|id| id.to_string()),
-            ":verification": patch.verification_status,
-            ":environment": patch.environment,
             ":set_remark": patch.remark.is_some(),
             ":remark": memory.remark,
             ":topic": topic.map(|id| id.to_string()),

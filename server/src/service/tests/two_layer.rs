@@ -27,7 +27,7 @@ fn candidate(memory: &PromptMemory, prompt: String) -> PromptMemoryCandidate {
     }
 }
 
-async fn atomic_contract(
+pub(super) async fn atomic_contract(
     writer: Arc<dyn TimelineWriteStore>,
     reader: Arc<dyn TimelineReadStore>,
 ) -> Result<()> {
@@ -48,11 +48,8 @@ async fn atomic_contract(
         &format!("前提：只对 B 环境生效；生产 A 不得修改。{}尾部保留：回滚路径、配置值 7880 和例外条件。", "仍有效的操作步骤与边界。".repeat(200)));
     old.project = Some(project.clone());
     old.topic_id = Some(topic.id);
-    old.environment = Some("production".into());
     old.remark = Some("保留备注".into());
     old.rationale = Some("部署与排障依据".into());
-    old.fact_time = Some(Utc::now());
-    old.verification_status = "verified_production".into();
     writer.insert_prompt_memory(&old).await?;
     let mut runs = Vec::new();
     for i in 0..4 {
@@ -84,16 +81,14 @@ async fn atomic_contract(
     assert_eq!(saved.id, old.id);
     assert_eq!(saved.revision_no, 2);
     assert_eq!(saved.prompt, new_text);
-    assert_eq!(saved.environment, old.environment);
-    assert_eq!(
-        saved.fact_time.map(|t| t.timestamp_micros()),
-        old.fact_time.map(|t| t.timestamp_micros())
-    );
-    assert_eq!(saved.verification_status, old.verification_status);
     assert_eq!(saved.remark, old.remark);
     assert_eq!(saved.rationale, old.rationale);
     let actual = writer.get_prompt_memory(old.id).await?.unwrap();
     assert_eq!(actual.metadata["history"][0]["prompt"], old.prompt);
+    for field in ["environment", "fact_time", "verification_status"] {
+        assert!(serde_json::to_value(&actual)?.get(field).is_none());
+        assert!(actual.metadata["history"][0].get(field).is_none());
+    }
     assert!(actual.metadata["history"][0]["metadata"]
         .get("history")
         .is_none());

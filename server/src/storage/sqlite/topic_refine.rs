@@ -11,7 +11,7 @@ pub(super) fn projects(db: &mut Connection) -> Result<Vec<String>> {
 }
 
 pub(super) fn memories(db: &Connection, project: &str, limit: u64) -> Result<Vec<PromptMemory>> {
-    Ok(db.prepare("SELECT * FROM prompt_memories WHERE project=? AND topic_id IS NULL AND status='active' AND invalid_at IS NULL ORDER BY updated_at,id LIMIT ?")?
+    Ok(db.prepare(&format!("SELECT {} FROM prompt_memories WHERE project=? AND topic_id IS NULL AND status='active' AND invalid_at IS NULL ORDER BY updated_at,id LIMIT ?", rows::MEMORY_COLUMNS))?
         .query_map(params![project,limit], rows::prompt_memory)?.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 

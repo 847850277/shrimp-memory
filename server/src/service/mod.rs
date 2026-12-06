@@ -32,9 +32,8 @@ use crate::{
     },
     domain::{
         deterministic_memory_topic_id, deterministic_prompt_memory_source_id,
-        normalize_source_relation_role,
-        MemoryTopic, PromptMemory, PromptMemoryCandidate, PromptMemoryExtractJob,
-        PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
+        normalize_source_relation_role, MemoryTopic, PromptMemory, PromptMemoryCandidate,
+        PromptMemoryExtractJob, PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
     },
     logging::service as service_log,
     storage::{PromptRunInsertOutcome, PromptRunPoolRef, TimelineWriteStore},
@@ -1828,9 +1827,6 @@ fn prompt_memory_from_candidate(
         topic_id,
         revision_no: 1,
         // Retained storage columns are compatibility defaults, never LLM outputs.
-        environment: None,
-        fact_time: None,
-        verification_status: "unknown".into(),
         scope_key: candidate.scope_key.clone(),
         project: candidate.project.clone(),
         title: candidate.title.clone(),
@@ -2109,6 +2105,7 @@ mod tests {
     mod global_recall;
     mod governance;
     mod project_boundaries;
+    mod schema_slim;
     mod sqlite;
     mod topic_refine;
     mod two_layer;
@@ -2879,9 +2876,6 @@ mod tests {
             id,
             topic_id: None,
             revision_no: 1,
-            environment: Some("general".to_string()),
-            fact_time: Some(Utc::now()),
-            verification_status: "unknown".to_string(),
             scope_key: scope_key.to_string(),
             project: Some("shrimp-memory-rs".to_string()),
             title: title.to_string(),

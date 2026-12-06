@@ -160,8 +160,6 @@ pub(super) async fn curate_in_transaction(
         nullable(memory.invalid_at.map(format_mysql_datetime)),
         status_changed.into(),
         nullable(memory.superseded_by.map(|u| u.to_string())),
-        nullable(patch.verification_status.as_deref()),
-        nullable(patch.environment.as_deref()),
         patch.remark.is_some().into(),
         nullable(memory.remark.as_deref()),
         nullable(topic.map(|u| u.to_string())),
@@ -169,8 +167,7 @@ pub(super) async fn curate_in_transaction(
     ];
     tx.exec(
         "UPDATE prompt_memories SET status = COALESCE(?, status), invalid_at = IF(?, ?, invalid_at),
-           superseded_by = IF(?, ?, superseded_by), verification_status = COALESCE(?, verification_status),
-           environment = COALESCE(?, environment), remark = IF(?, ?, remark), topic_id = COALESCE(?, topic_id), revision_no = revision_no + 1
+           superseded_by = IF(?, ?, superseded_by), remark = IF(?, ?, remark), topic_id = COALESCE(?, topic_id), revision_no = revision_no + 1
          WHERE id = ?",
         args,
     ).await?;
@@ -338,16 +335,13 @@ pub(super) async fn update_card(
     let changed = tx
         .exec(
             "UPDATE prompt_memories SET title=?, prompt=?, rationale=?, remark=?,
-        environment=?, fact_time=?, verification_status=?, metadata=?, revision_no=?, updated_at=?
+        metadata=?, revision_no=?, updated_at=?
         WHERE id=? AND revision_no=? AND project <=> ? AND status='active' AND invalid_at IS NULL",
             vec![
                 next.title.clone().into(),
                 next.prompt.clone().into(),
                 nullable(next.rationale.clone()),
                 nullable(next.remark.clone()),
-                nullable(next.environment.clone()),
-                nullable(next.fact_time.map(format_mysql_datetime)),
-                next.verification_status.clone().into(),
                 next.metadata.to_string().into(),
                 next.revision_no.into(),
                 format_mysql_datetime(next.updated_at).into(),

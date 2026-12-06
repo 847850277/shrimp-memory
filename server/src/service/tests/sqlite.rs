@@ -218,10 +218,10 @@ async fn sqlite_file_reopens_service_writes_and_routes_share_governance_and_evid
     assert_eq!(edited["memory"]["superseded_by"], json!(uid(2)));
     assert!(edited["memory"]["invalid_at"].is_string());
     let result=routes.rpc("tools/call",json!({"name":"memory_curate_prompt_memory","arguments":{
-        "prompt_memory_id":uid(1),"status":"active","topic_key":"transport","verification_status":"verified_local","environment":"local"
+        "prompt_memory_id":uid(1),"status":"active","topic_key":"transport","remark":"人工确认"
     }}),&auth,StatusCode::OK).await;
     let restored = &result["result"]["structuredContent"]["memory"];
-    assert_eq!(restored["verification_status"], "verified_local");
+    assert_eq!(restored["remark"], "人工确认");
     assert!(restored["invalid_at"].is_null() && restored["superseded_by"].is_null());
     // One registered topic and one inferred from a legacy scope move together.
     let merge = json!({"project":"editor","source_topic_keys":["transport","raw"],"target_topic_key":"input",
@@ -322,9 +322,6 @@ async fn sqlite_mcp_recall_union_finds_old_versions_and_keeps_project_heads_isol
         m.revision_no = version;
         m.metadata = json!({"topic_key":"Project Principles"});
         m.created_at = old + ChronoDuration::seconds(n as i64);
-        if n == 2 {
-            m.verification_status = "verified_production".into();
-        }
         service.save_prompt_memory(m).await?;
     }
     for n in 10..70 {

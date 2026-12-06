@@ -117,6 +117,8 @@ docker compose up -d
   ```
   随后各设备的 MCP 客户端统一指向 `http://127.0.0.1:7879/mcp` 即可。
 
+`prompt_memories` 仅保留 15 列：原生知识卡片字段加 `topic_id`、`revision_no`。新代码兼容保留旧三列的数据库，启动不自动删列或删表；已有数据的显式迁移见 [记忆表瘦身迁移](docs/memory-schema-migration.md)。
+
 ### 方式三：连接已有外部 MySQL（独立 Docker 部署）
 
 已有独立 MySQL 8.x 时，使用 `deploy/server/` 独立部署：
@@ -128,7 +130,7 @@ cp server.env.example server.env
 sh start.sh
 ```
 
-- 已有空库时服务启动自动建表并对齐 `utf8mb4_unicode_ci`（无物理外键，全由应用与索引维护）；如需手动初始化库表，直接执行统一脚本 [docs/schema.mysql.sql](docs/schema.mysql.sql)：
+- 已有空库时服务启动自动建立 7 张表并对齐 `utf8mb4_unicode_ci`（无物理外键，全由应用与索引维护）；如需手动初始化库表，直接执行统一脚本 [docs/schema.mysql.sql](docs/schema.mysql.sql)：
   ```bash
   mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
@@ -282,7 +284,7 @@ shrimp-memory-rs/
 ├── bin/                    # 客户端采集 CLI（Codex / Antigravity Stop Hook）
 ├── prompts/                # MCP 协议说明书与摘要 / 提取 / 去重 / Topic 提炼系统提示词
 ├── docs/
-│   └── schema.mysql.sql    # 已选 MySQL 8.x 数据库的 8 表初始化 DDL
+│   └── schema.mysql.sql    # 已选 MySQL 8.x 数据库的 7 表初始化 DDL
 ├── deploy/server/          # 独立外部 MySQL 生产部署配置与 Dockerfile
 ├── compose.yaml            # 根目录一键 Docker Compose (MySQL 8.4 + Server)
 └── LICENSE                 # MIT License

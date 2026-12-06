@@ -5,13 +5,12 @@ use rbatis::executor::Executor;
 use rbs::Value;
 use serde::{de::DeserializeOwned, Deserialize};
 
-pub(super) const BUSINESS_TABLES: [&str; 8] = [
+pub(super) const BUSINESS_TABLES: [&str; 7] = [
     "prompt_memories",
     "prompt_runs",
     "memory_topics",
     "prompt_memory_sources",
     "prompt_run_tags",
-    "prompt_memory_extract_cluster_freezes",
     "prompt_memory_extract_jobs",
     "prompt_run_digest_jobs",
 ];
@@ -72,7 +71,7 @@ impl<'a> SchemaBootstrap<'a> {
                 .query(
                     "SELECT TABLE_NAME AS table_name FROM information_schema.TABLES
                  WHERE TABLE_SCHEMA = DATABASE() AND TABLE_TYPE = 'BASE TABLE'
-                   AND TABLE_NAME IN (?, ?, ?, ?, ?, ?, ?, ?)",
+                   AND TABLE_NAME IN (?, ?, ?, ?, ?, ?, ?)",
                     BUSINESS_TABLES.map(Value::from).into(),
                 )
                 .await
@@ -153,7 +152,7 @@ impl<'a> SchemaBootstrap<'a> {
              LEFT JOIN information_schema.COLUMNS c ON c.TABLE_SCHEMA = t.TABLE_SCHEMA
                  AND c.TABLE_NAME = t.TABLE_NAME AND c.CHARACTER_SET_NAME IS NOT NULL
              WHERE t.TABLE_SCHEMA = DATABASE() AND t.TABLE_TYPE = 'BASE TABLE'
-                 AND t.TABLE_NAME IN (?, ?, ?, ?, ?, ?, ?, ?)",
+                 AND t.TABLE_NAME IN (?, ?, ?, ?, ?, ?, ?)",
                 BUSINESS_TABLES.map(Value::from).into(),
             )
             .await

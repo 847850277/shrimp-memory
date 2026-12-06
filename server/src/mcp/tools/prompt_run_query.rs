@@ -10,8 +10,7 @@ use uuid::Uuid;
 
 use crate::{
     domain::{
-        normalize_topic_key, MemoryTopic, PromptMemory, PromptMemorySource,
-        PromptRun, PromptRunTag,
+        normalize_topic_key, MemoryTopic, PromptMemory, PromptMemorySource, PromptRun, PromptRunTag,
     },
     mcp::protocol::{CallToolResult, ToolDefinition},
     storage::{
@@ -814,11 +813,13 @@ impl McpTool for FindSimilarWorkTool {
         similar_prompt_memories.sort_by(|left, right| {
             // Fixed half-point bands make near-equal semantic scores use activity,
             // without arbitrary verification/environment bonuses or non-transitive ties.
-            let rank = |m: &SimilarPromptMemoryMatch| (
-                (m.similarity_score * 2.0).round() as i64,
-                m.prompt_memory.updated_at,
-                m.prompt_memory.id,
-            );
+            let rank = |m: &SimilarPromptMemoryMatch| {
+                (
+                    (m.similarity_score * 2.0).round() as i64,
+                    m.prompt_memory.updated_at,
+                    m.prompt_memory.id,
+                )
+            };
             rank(right).cmp(&rank(left))
         });
         let result_limit = normalize_result_limit(request.result_limit);
@@ -852,15 +853,19 @@ impl McpTool for FindSimilarWorkTool {
         };
         for topic in &mut matched_topics {
             topic.memories.sort_by(|a, b| {
-                scores[&b.id].total_cmp(&scores[&a.id])
+                scores[&b.id]
+                    .total_cmp(&scores[&a.id])
                     .then_with(|| b.updated_at.cmp(&a.updated_at))
                     .then_with(|| b.id.cmp(&a.id))
             });
         }
         matched_topics.sort_by(|a, b| {
-            topic_score(b).total_cmp(&topic_score(a))
-                .then_with(|| b.memories.first().map(|m| m.updated_at)
-                    .cmp(&a.memories.first().map(|m| m.updated_at)))
+            topic_score(b).total_cmp(&topic_score(a)).then_with(|| {
+                b.memories
+                    .first()
+                    .map(|m| m.updated_at)
+                    .cmp(&a.memories.first().map(|m| m.updated_at))
+            })
         });
 
         let prompt_run_docs = prompt_runs
@@ -4235,9 +4240,6 @@ mod tests {
             id,
             topic_id: None,
             revision_no: 1,
-            environment: Some("general".to_string()),
-            fact_time: Some(Utc::now()),
-            verification_status: "unknown".to_string(),
             scope_key: scope_key.to_string(),
             project: Some("shrimp-memory-rs".to_string()),
             title: title.to_string(),
