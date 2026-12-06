@@ -40,7 +40,8 @@ impl TopicSnapshot {
 
     /// Do not hash review metadata or topic timestamps: writing the marker must not invalidate it.
     pub fn fingerprint(&self) -> String {
-        let state = json!({"version":1,"project":self.project,
+        // Bump when the catalog review policy changes so persisted decisions are re-evaluated once.
+        let state = json!({"version":2,"project":self.project,
             "topics":self.topics.iter().map(|t| json!([t.id,t.topic_key,t.title,t.description])).collect::<Vec<_>>(),
             "memories":self.memories});
         Uuid::new_v5(&Uuid::NAMESPACE_OID, state.to_string().as_bytes()).to_string()
