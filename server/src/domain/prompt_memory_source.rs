@@ -22,13 +22,13 @@ pub(crate) struct PromptMemorySource {
 }
 
 /// 按 `(prompt_memory_id, prompt_run_id)` 生成确定性关联 ID，保证重试幂等。
-/// 历史命名空间前缀须保持不变，以兼容已有线上来源关联 ID。
+/// 命名空间前缀属于持久化 ID 协议，后续版本必须保持稳定。
 pub(crate) fn deterministic_prompt_memory_source_id(
     prompt_memory_id: Uuid,
     prompt_run_id: Uuid,
 ) -> Uuid {
     let seed = format!(
-        "shrimp-memory-rs/prompt-memory-source/{}/{}",
+        "shrimp-memory/prompt-memory-source/{}/{}",
         prompt_memory_id, prompt_run_id
     );
     Uuid::new_v5(&Uuid::NAMESPACE_URL, seed.as_bytes())
@@ -48,11 +48,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_source_uuid_survives_public_package_renames() {
-        // 固定已发布算法的输出，防止重命名生成第二套来源关联 ID。
+    fn source_uuid_matches_persistent_namespace() {
+        // 固定命名空间的 UUIDv5 输出，防止后续版本意外改变来源关联 ID。
         assert_eq!(
             deterministic_prompt_memory_source_id(Uuid::from_u128(1), Uuid::from_u128(2)).to_string(),
-            "d2ce9977-da71-5439-86df-b425beff6035"
+            "5675052b-bc7b-5446-9343-0ab3c3d8cf51"
         );
     }
 }

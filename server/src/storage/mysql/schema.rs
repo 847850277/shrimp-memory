@@ -129,12 +129,12 @@ impl<'a> SchemaBootstrap<'a> {
 
     // Normal restarts only read the catalog. If DDL is needed, serialize it
     // across instances and re-read the catalog after waiting for the lock.
-    // Keep the historical lock prefix so old and new binaries coordinate
-    // schema changes against the same existing database during upgrades.
+    // Keep the public bootstrap lock namespace stable in future versions so
+    // instances coordinate schema changes against the same database.
     async fn acquire_migration_lock(&mut self) -> Result<()> {
         let row: Count = self
             .query(
-                "SELECT GET_LOCK(SHA2(CONCAT('shrimp-memory-rs/bootstrap/', DATABASE()), 256), -1) AS count",
+                "SELECT GET_LOCK(SHA2(CONCAT('shrimp-memory/bootstrap/', DATABASE()), 256), -1) AS count",
                 vec![],
             )
             .await

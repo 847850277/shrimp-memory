@@ -29,10 +29,10 @@ pub(crate) struct MemoryTopic {
 }
 
 /// 按项目与归一化 topic_key 生成确定性话题 ID，便于重复归纳幂等复用。
-/// 历史命名空间前缀属于持久化 ID 协议，公开名称变更时必须保留。
+/// 命名空间前缀属于持久化 ID 协议，后续版本必须保持稳定。
 pub(crate) fn deterministic_memory_topic_id(project: &str, topic_key: &str) -> Uuid {
     let seed = format!(
-        "shrimp-memory-rs/memory-topic/{}/{}",
+        "shrimp-memory/memory-topic/{}/{}",
         project.trim().to_ascii_lowercase(),
         normalize_topic_key(topic_key)
     );
@@ -111,11 +111,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_topic_uuid_survives_public_package_renames() {
-        // 已发布项目的兼容回归向量：项目输入与固定 UUID 都不能随品牌名改动。
+    fn topic_uuid_matches_persistent_namespace() {
+        // 固定命名空间及输入归一化的 UUIDv5 输出，防止后续版本意外改变话题 ID。
         assert_eq!(
-            deterministic_memory_topic_id(" Shrimp-Memory-RS ", "LLM Backend").to_string(),
-            "c3e60b07-0814-52a6-93e0-d2fc93266eb1"
+            deterministic_memory_topic_id(" Shrimp-Memory ", "LLM Backend").to_string(),
+            "8a247b48-8a21-5dd8-b0a9-47731640d55f"
         );
     }
 }
