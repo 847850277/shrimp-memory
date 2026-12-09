@@ -2242,20 +2242,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
-name = "shrimp-memory-bin"
-version = "1.0.0"
-dependencies = [
- "anyhow",
- "chrono",
- "hostname",
- "reqwest",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
-]
-
-[[package]]
 name = "shrimp-memory"
 version = "1.0.0"
 dependencies = [
@@ -2278,6 +2264,20 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "shrimp-memory-bin"
+version = "1.0.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "hostname",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
 ]
 
 [[package]]

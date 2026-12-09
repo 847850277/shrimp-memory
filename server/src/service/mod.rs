@@ -32,14 +32,16 @@ use crate::{
         PromptRunDigestJobConfig,
     },
     domain::{
-        deterministic_memory_topic_id, deterministic_prompt_memory_source_id,
-        normalize_source_relation_role, validate_prompt_memory_size, MemoryTopic, PromptMemory,
-        PromptMemoryCandidate, PromptMemoryExtractJob, PromptMemorySource, PromptRun,
-        PromptRunDigestJob, PromptRunTag,
+        deterministic_prompt_memory_source_id, normalize_source_relation_role,
+        validate_prompt_memory_size, PromptMemory, PromptMemoryCandidate, PromptMemoryExtractJob,
+        PromptMemorySource, PromptRun, PromptRunDigestJob, PromptRunTag,
     },
     logging::service as service_log,
     storage::{PromptRunInsertOutcome, PromptRunPoolRef, TimelineWriteStore},
 };
+
+#[cfg(test)]
+use crate::domain::{deterministic_memory_topic_id, MemoryTopic};
 
 use prompt_memory_extraction::PromptMemoryPoolExtractor;
 pub(crate) use prompt_memory_extraction::{
@@ -54,7 +56,7 @@ pub(crate) use prompt_run_tagging::{
 #[cfg(test)]
 use prompt_run_tagging::{PromptRunDigest, PromptRunDigestTag};
 
-const PROMPT_MEMORY_EXTRACT_PROMPT_VERSION: &str = "prompt_memory_extract_v5_decoupled";
+const PROMPT_MEMORY_EXTRACT_PROMPT_VERSION: &str = "prompt_memory_extract_v13_select_for_match";
 const PROMPT_MEMORY_EXTRACT_JOB_LEASE_SECONDS: i64 = 900;
 const FULL_SWEEP_MAX_CONSECUTIVE_FAILURES: u32 = 5;
 
@@ -478,7 +480,7 @@ impl MemoryService {
             concurrency = config.concurrency,
             pool_size = config.pool_size,
             min_selected_runs = config.min_selected_runs,
-            max_selected_runs = config.max_selected_runs,
+            selection_limit = "actual_eligible_pool_size",
             max_attempts = config.max_attempts,
             skip_ttl_seconds = config.skip_ttl_seconds,
             max_tokens = config.max_tokens,
@@ -972,6 +974,7 @@ impl MemoryService {
                 return Ok(ExtractPoolOutcome::Skipped);
             }
             PromptMemoryPoolExtraction::Create(candidate) => {
+                candidate.validate_for_write("create", None)?;
                 (candidate, None, 0, false, None, None)
             }
             PromptMemoryPoolExtraction::UpdateMemory(v) => (
@@ -1017,6 +1020,10 @@ impl MemoryService {
                 current.revision_no == expected_revision,
                 "revision conflict; re-evaluate complete current card"
             );
+            candidate.validate_for_write(
+                if updating { "update_memory" } else { "merge" },
+                Some((current.id, current.revision_no)),
+            )?;
             let saved = self
                 .timeline_store
                 .update_prompt_memory_in_place(
@@ -1752,7 +1759,9 @@ fn build_prompt_memory_extract_job(
             "prompt_version": PROMPT_MEMORY_EXTRACT_PROMPT_VERSION,
             "pool_size": config.pool_size,
             "min_selected_runs": config.min_selected_runs,
-            "max_selected_runs": config.max_selected_runs,
+            "max_selected_runs": prompt_runs.len(),
+            "selection_limit": "actual_eligible_pool_size",
+            "max_tokens": config.max_tokens,
             "skip_ttl_seconds": config.skip_ttl_seconds,
             "prompt_run_pool_count": prompt_runs.len()
         }),
@@ -1775,7 +1784,7 @@ fn prompt_memory_extract_pool_fingerprint(
         project.trim(),
         config.pool_size,
         config.min_selected_runs,
-        config.max_selected_runs
+        prompt_runs.len()
     );
     Uuid::new_v5(&Uuid::NAMESPACE_URL, key.as_bytes()).to_string()
 }
@@ -1814,10 +1823,9 @@ fn normalize_prompt_memory_extract_job_config(
     config.concurrency = config.concurrency.clamp(1, 16);
     config.pool_size = config.pool_size.clamp(3, 200);
     config.min_selected_runs = config.min_selected_runs.clamp(3, 8);
-    config.max_selected_runs = config.max_selected_runs.clamp(config.min_selected_runs, 8);
     config.max_attempts = config.max_attempts.max(1);
     config.skip_ttl_seconds = config.skip_ttl_seconds.clamp(300, 2_592_000);
-    config.max_tokens = config.max_tokens.clamp(1_024, 32_768);
+    config.max_tokens = config.max_tokens.max(1);
     config
 }
 
@@ -2059,6 +2067,7 @@ fn is_cjk(ch: char) -> bool {
 }
 
 fn validate_prompt_memory(prompt_memory: &PromptMemory) -> Result<()> {
+    crate::domain::validate_prompt_memory_field_lengths(&prompt_memory.title, &prompt_memory.scope_key)?;
     ensure!(
         !prompt_memory.scope_key.trim().is_empty(),
         "scope_key must not be empty"
@@ -2122,6 +2131,8 @@ mod tests {
     mod global_recall;
     mod governance;
     mod project_boundaries;
+    mod recall_context;
+    mod recall_candidates;
     mod schema_slim;
     mod sqlite;
     mod topic_consolidate;

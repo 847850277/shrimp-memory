@@ -91,7 +91,11 @@ async fn pool_refs_match_full_windows_and_load_claimed_bodies_in_chronological_o
     let mut ids = job.pool_run_ids.clone();
     ids.reverse();
     let loaded = db.get_prompt_runs_by_ids(&ids).await?;
-    assert_eq!(serde_json::to_value(&loaded)?, serde_json::to_value(&full)?);
+    let mut expected = full.clone();
+    for run in &mut expected {
+        run.metadata = json!({"one_line_summary":null,"prompt_run_digest":{"one_line_summary":null}});
+    }
+    assert_eq!(serde_json::to_value(&loaded)?, serde_json::to_value(&expected)?);
     assert!(db.get_prompt_runs_by_ids(&[]).await?.is_empty());
     // Hydration is by the claimed IDs, even if eligibility changed meanwhile.
     db.mark_prompt_runs_memory_extracted(&ids, at()).await?;
@@ -112,6 +116,81 @@ async fn pool_refs_match_full_windows_and_load_claimed_bodies_in_chronological_o
         db.get_prompt_runs_by_ids(&[refs[0].id]).await.is_err(),
         "light scans must never decode metadata"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn extraction_reads_keep_originals_and_summary_fallback_fields_without_large_metadata(
+) -> Result<()> {
+    let db = SqliteStore::open(":memory:").await?;
+    db.bootstrap().await?;
+    let cases = [
+        (
+            json!({"one_line_summary":" 顶层摘要\n保留 ","prompt_run_digest":{"one_line_summary":"digest 摘要","tags":["tag"]}}),
+            json!(" 顶层摘要\n保留 "),
+            json!("digest 摘要"),
+        ),
+        (
+            json!({"one_line_summary":"  ","prompt_run_digest":{"one_line_summary":"回退 digest"}}),
+            json!("  "),
+            json!("回退 digest"),
+        ),
+        (
+            json!({"one_line_summary":{"invalid":"huge".repeat(1000)},"prompt_run_digest":{"one_line_summary":"有效 digest"}}),
+            json!(null),
+            json!("有效 digest"),
+        ),
+        (
+            json!({"prompt_run_digest":{"one_line_summary":["not text"]}}),
+            json!(null),
+            json!(null),
+        ),
+        (json!({}), json!(null), json!(null)),
+        (json!(null), json!(null), json!(null)),
+        (json!(["legacy"]), json!(null), json!(null)),
+    ];
+    for (i, (mut metadata, top, digest)) in cases.into_iter().enumerate() {
+        if let Some(object) = metadata.as_object_mut() {
+            object.insert(
+                "tool_calls".into(),
+                json!([{"output":"大段工具输出".repeat(20_000)}]),
+            );
+        }
+        let mut original = run(i as u128 + 1);
+        original.request_text = "完整请求\n".repeat(1500);
+        original.response_text = Some("完整回复\n".repeat(1500));
+        original.response_summary = Some("response_summary 回退摘要".into());
+        original.feedback = Some("用户反馈".into());
+        original.outcome = Some("success".into());
+        original.metadata = metadata;
+        db.insert_prompt_run(&original).await?;
+        let full = db.get_prompt_run(original.id).await?.unwrap();
+        assert_eq!(full.metadata, original.metadata);
+        let loaded = db
+            .get_prompt_runs_by_ids(&[original.id])
+            .await?
+            .pop()
+            .unwrap();
+        assert!(loaded.metadata.to_string().len() < 256);
+        let mut expected = full.clone();
+        expected.metadata =
+            json!({"one_line_summary":top,"prompt_run_digest":{"one_line_summary":digest}});
+        assert_eq!(
+            serde_json::to_value(loaded)?,
+            serde_json::to_value(expected)?
+        );
+        // The extraction projection must neither rewrite persisted metadata nor affect detail reads.
+        assert_eq!(
+            db.get_prompt_run(original.id).await?.unwrap().metadata,
+            original.metadata
+        );
+        assert_eq!(
+            db.fetch(PromptRunReadQuery::by_id(original.id.to_string()))
+                .await?[0]
+                .metadata,
+            original.metadata
+        );
+    }
     Ok(())
 }
 

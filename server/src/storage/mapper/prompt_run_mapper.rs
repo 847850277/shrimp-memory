@@ -6,44 +6,77 @@ use crate::{
         PromptRunMemoryExtractedModel, PromptRunPoolRefRowModel, PromptRunProjectRowModel,
         PromptRunRowModel, PromptRunUnboundPoolModel, PromptRunUnboundProjectScanModel,
     },
-    storage::query::PromptRunReadQuery,
+    storage::query::{
+        PromptRunProjection, PromptRunReadQuery, RecallRunContextQuery, RecallRunSearchQuery,
+    },
 };
 
 /// `prompt_runs` 表的 SQL 映射器。
 ///
-/// 负责提示词执行记录的建表、插入和条件查询。
+/// 负责提示词执行记录的插入和条件查询。
 pub(crate) struct PromptRunMapper;
 
 impl PromptRunMapper {
+    pub(crate) async fn search_query(
+        rb: &dyn rbatis::executor::Executor,
+        search: &RecallRunSearchQuery,
+    ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
+        if search.search_terms.is_empty() {
+            Self::read(rb, &search.runs, PromptRunProjection::Search, None).await
+        } else {
+            Self::search(rb, &search.runs, &search.search_terms).await
+        }
+    }
+
     pub(crate) async fn query(
         rb: &dyn rbatis::executor::Executor,
         query: &PromptRunReadQuery,
     ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
-        Self::read(rb, query, false).await
+        Self::read(rb, query, PromptRunProjection::Full, None).await
     }
 
     pub(crate) async fn recall_query(
         rb: &dyn rbatis::executor::Executor,
         query: &PromptRunReadQuery,
     ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
-        Self::read(rb, query, true).await
+        Self::read(rb, query, PromptRunProjection::Recall, None).await
+    }
+
+    pub(crate) async fn extraction_query(
+        rb: &dyn rbatis::executor::Executor,
+        query: &PromptRunReadQuery,
+    ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
+        Self::read(rb, query, PromptRunProjection::Extraction, None).await
+    }
+
+    pub(crate) async fn context_query(
+        rb: &dyn rbatis::executor::Executor,
+        context: &RecallRunContextQuery,
+    ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
+        let projection = if context.original_text {
+            PromptRunProjection::Original
+        } else {
+            PromptRunProjection::Recall
+        };
+        Self::read(rb, &context.runs, projection, Some(context)).await
     }
 }
 
 #[rbatis::html_sql("src/storage/mapper/prompt_run_mapper.html")]
 impl PromptRunMapper {
+    async fn search(
+        rb: &dyn rbatis::executor::Executor,
+        query: &PromptRunReadQuery,
+        search_terms: &[String],
+    ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
+        rbatis::impled!()
+    }
+
     /// Covering-index scan with the same eligibility, cursor and ordering as full runs.
     pub(crate) async fn find_unbound_oldest_pool_refs_by_project(
         rb: &dyn rbatis::executor::Executor,
         args: &PromptRunUnboundPoolModel,
     ) -> Result<Vec<PromptRunPoolRefRowModel>, rbatis::Error> {
-        rbatis::impled!()
-    }
-
-    /// 初始化 `prompt_runs` 表。
-    pub(crate) async fn bootstrap(
-        rb: &dyn rbatis::executor::Executor,
-    ) -> Result<rbatis::rbdc::db::ExecResult, rbatis::Error> {
         rbatis::impled!()
     }
 
@@ -83,7 +116,8 @@ impl PromptRunMapper {
     async fn read(
         rb: &dyn rbatis::executor::Executor,
         query: &PromptRunReadQuery,
-        recall: bool,
+        projection: PromptRunProjection,
+        context: Option<&RecallRunContextQuery>,
     ) -> Result<Vec<PromptRunRowModel>, rbatis::Error> {
         rbatis::impled!()
     }

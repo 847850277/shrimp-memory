@@ -47,12 +47,12 @@ use super::model::{
 use super::{
     query::{MemoryTopicReadQuery, PromptMemoryReadQuery, PromptRunReadQuery, TimelineReadQuery},
     PromptRunInsertOutcome, PromptRunPoolRef, TimelineReadResult, TimelineReadStore,
-    TimelineReadStoreExt, TimelineWriteStore,
+    TimelineReadStoreExt, TimelineWriteStore, DB_OPERATION_TIMEOUT,
 };
 
 /// MySQL 时间线存储实现。
 ///
-/// 基于 rbatis 封装建表、写入和查询逻辑，当前是项目里唯一落地的时间线存储后端。
+/// 基于 rbatis 封装 MySQL 初始化、写入和查询逻辑。
 #[derive(Clone)]
 pub struct MysqlStore {
     rb: RBatis,
@@ -63,7 +63,6 @@ const MYSQL_MAX_OPEN_CONNS: u64 = 8;
 const MYSQL_MAX_IDLE_CONNS: u64 = 4;
 // Retire old sessions on checkout before reusing connections past wait_timeout=300s.
 const MYSQL_CONN_MAX_LIFETIME: Duration = Duration::from_secs(180);
-const MYSQL_POOL_TIMEOUT: Duration = Duration::from_secs(15);
 
 impl MysqlStore {
     /// 初始化驱动和连接池；实际连接在首次获取时建立。
@@ -75,33 +74,37 @@ impl MysqlStore {
             .context("invalid MySQL connection options")?
             .charset("utf8mb4")
             .collation("utf8mb4_unicode_ci");
-        rb.init_option::<_, _, DefaultPool>(MysqlDriver {}, options.clone())
+        let pool = DefaultPool::new_option(MysqlDriver {}, options.clone())
             .context("failed to initialize MySQL pool")?;
-        let store = Self { rb, options };
         // Configure before exposing the store: fast_pool only timestamps new
         // connections when a lifetime policy is already enabled.
-        store.configure_pool().await?;
+        Self::configure_pool(&pool).await;
+        rb.init_pool(pool).context("failed to register MySQL pool")?;
+        let store = Self { rb, options };
         storage_log::mysql_connected();
         Ok(store)
     }
 
-    async fn configure_pool(&self) -> Result<()> {
-        let pool = self.rb.get_pool()?;
+    async fn configure_pool(pool: &DefaultPool) {
+        use rbatis::rbdc::pool::Pool;
         pool.set_max_open_conns(MYSQL_MAX_OPEN_CONNS).await;
         pool.set_max_idle_conns(MYSQL_MAX_IDLE_CONNS).await;
         pool.set_conn_max_lifetime(Some(MYSQL_CONN_MAX_LIFETIME))
             .await;
-        pool.set_timeout(Some(MYSQL_POOL_TIMEOUT)).await;
+        pool.set_timeout(Some(DB_OPERATION_TIMEOUT)).await;
+        // Pool::set_timeout changes only acquisition. Configure the typed pool
+        // too, otherwise its health check silently keeps the 10-second default.
+        pool.inner.set_timeout_check(Some(DB_OPERATION_TIMEOUT));
         // rbdc-mysql 4.9.2 exposes no TCP connect/read/write timeout options.
         // Pool acquisition is bounded here; worker deadlines also bound SQL I/O.
         info!(
             max_open = MYSQL_MAX_OPEN_CONNS,
             max_idle = MYSQL_MAX_IDLE_CONNS,
             conn_max_lifetime_seconds = MYSQL_CONN_MAX_LIFETIME.as_secs(),
-            pool_timeout_seconds = MYSQL_POOL_TIMEOUT.as_secs(),
+            pool_timeout_seconds = DB_OPERATION_TIMEOUT.as_secs(),
+            pool_check_timeout_seconds = DB_OPERATION_TIMEOUT.as_secs(),
             "MySQL connection pool configured"
         );
-        Ok(())
     }
 }
 
@@ -188,304 +191,7 @@ fn is_transient_connection_error(error: &rbatis::Error) -> bool {
 
 impl MysqlStore {
     async fn bootstrap_schema(db: &dyn Executor) -> Result<()> {
-        let mut schema = SchemaBootstrap::new(db);
-        let existing = schema.existing_tables().await?;
-        if !existing.contains("memory_topics") {
-            MemoryTopicMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap memory_topics table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "memory_topics",
-                "ALTER TABLE memory_topics ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure memory_topics primary key")?;
-        schema.ensure_index_exists(
-            "memory_topics",
-            "uk_memory_topics_project_key",
-            "ALTER TABLE memory_topics ADD UNIQUE INDEX uk_memory_topics_project_key (project, topic_key)",
-        )
-        .await
-        .context("failed to ensure memory_topics unique index")?;
-        schema.ensure_index_exists(
-            "memory_topics",
-            "idx_memory_topics_project_updated",
-            "ALTER TABLE memory_topics ADD INDEX idx_memory_topics_project_updated (project, updated_at)",
-        )
-        .await
-        .context("failed to ensure memory_topics project updated index")?;
-        if !existing.contains("prompt_memories") {
-            PromptMemoryMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_memories table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_memories",
-                "ALTER TABLE prompt_memories ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_memories primary key")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "topic_id",
-            "ALTER TABLE prompt_memories ADD COLUMN topic_id VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '归属话题主键（memory_topics.id）' AFTER id",
-        )
-        .await
-        .context("failed to ensure prompt_memories.topic_id column")?;
-        schema.ensure_column_exists(
-            "prompt_memories", "revision_no",
-            "ALTER TABLE prompt_memories ADD COLUMN revision_no INT UNSIGNED NOT NULL DEFAULT 1",
-        ).await?;
-        schema.ensure_column_exists(
-            "prompt_memories", "updated_at",
-            "ALTER TABLE prompt_memories ADD COLUMN updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6)",
-        ).await?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "remark",
-            "ALTER TABLE prompt_memories ADD COLUMN remark TEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '备注' AFTER rationale",
-        )
-        .await
-        .context("failed to ensure prompt_memories.remark column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "status",
-            "ALTER TABLE prompt_memories ADD COLUMN status VARCHAR(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'active' COMMENT '生命周期状态：active/deprecated/superseded/rejected' AFTER remark",
-        )
-        .await
-        .context("failed to ensure prompt_memories.status column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "invalid_at",
-            "ALTER TABLE prompt_memories ADD COLUMN invalid_at DATETIME(6) NULL COMMENT '失效时间；为空表示当前仍有效' AFTER status",
-        )
-        .await
-        .context("failed to ensure prompt_memories.invalid_at column")?;
-        schema.ensure_column_exists(
-            "prompt_memories",
-            "superseded_by",
-            "ALTER TABLE prompt_memories ADD COLUMN superseded_by VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '替代它的新提示记忆主键' AFTER invalid_at",
-        )
-        .await
-        .context("failed to ensure prompt_memories.superseded_by column")?;
-        schema.ensure_index_exists(
-            "prompt_memories",
-            "idx_prompt_memories_project_status_updated_at",
-            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_project_status_updated_at (project, status, updated_at)",
-        )
-        .await
-        .context("failed to ensure prompt_memories project status index")?;
-        schema.ensure_index_exists(
-            "prompt_memories",
-            "idx_prompt_memories_project_topic_updated",
-            "ALTER TABLE prompt_memories ADD INDEX idx_prompt_memories_project_topic_updated (project, topic_id, updated_at)",
-        )
-        .await
-        .context("failed to ensure prompt_memories project topic index")?;
-        if !existing.contains("prompt_memory_sources") {
-            PromptMemorySourceMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_memory_sources table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_memory_sources",
-                "ALTER TABLE prompt_memory_sources ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_memory_sources primary key")?;
-        schema.ensure_index_exists(
-            "prompt_memory_sources",
-            "uk_prompt_memory_sources_memory_run",
-            "ALTER TABLE prompt_memory_sources ADD UNIQUE INDEX uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_sources unique index")?;
-        schema.ensure_index_exists(
-            "prompt_memory_sources",
-            "idx_prompt_memory_sources_run",
-            "ALTER TABLE prompt_memory_sources ADD INDEX idx_prompt_memory_sources_run (prompt_run_id)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_sources run index")?;
-        schema.ensure_index_exists(
-            "prompt_memory_sources",
-            "idx_prompt_memory_sources_project_memory",
-            "ALTER TABLE prompt_memory_sources ADD INDEX idx_prompt_memory_sources_project_memory (project, prompt_memory_id)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_sources project memory index")?;
-        if !existing.contains("prompt_runs") {
-            PromptRunMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_runs table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_runs",
-                "ALTER TABLE prompt_runs ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_runs primary key")?;
-        schema.ensure_column_exists(
-            "prompt_runs",
-            "prompt_memory_id",
-            "ALTER TABLE prompt_runs ADD COLUMN prompt_memory_id VARCHAR(36) CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NULL COMMENT '关联的提示记忆主键' AFTER id",
-        )
-        .await
-        .context("failed to ensure prompt_runs.prompt_memory_id column")?;
-        schema.ensure_column_exists(
-            "prompt_runs",
-            "duration_seconds",
-            "ALTER TABLE prompt_runs ADD COLUMN duration_seconds DECIMAL(12,3) NULL COMMENT '本轮请求开始到最终响应完成的总耗时，单位秒，精确到毫秒，包含工具执行和等待' AFTER outcome",
-        )
-        .await
-        .context("failed to ensure prompt_runs.duration_seconds column")?;
-        schema.ensure_column_exists(
-            "prompt_runs",
-            "memory_extracted_at",
-            "ALTER TABLE prompt_runs ADD COLUMN memory_extracted_at DATETIME(6) NULL COMMENT '首次绑定知识点证据的时间' AFTER metadata",
-        )
-        .await
-        .context("failed to ensure prompt_runs.memory_extracted_at column")?;
-        schema.ensure_index_exists(
-            "prompt_runs",
-            "idx_prompt_runs_project_extracted_created_at",
-            "ALTER TABLE prompt_runs ADD INDEX idx_prompt_runs_project_extracted_created_at (project, memory_extracted_at, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_runs project extracted index")?;
-        schema.ensure_index_exists(
-            "prompt_runs",
-            "idx_prompt_runs_prompt_memory_created_at",
-            "ALTER TABLE prompt_runs ADD INDEX idx_prompt_runs_prompt_memory_created_at (prompt_memory_id, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_runs prompt memory index")?;
-        schema.ensure_index_exists(
-            "prompt_runs",
-            "idx_prompt_runs_session_created_at",
-            "ALTER TABLE prompt_runs ADD INDEX idx_prompt_runs_session_created_at (session_id, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_runs session index")?;
-        schema.ensure_index_exists(
-            "prompt_runs",
-            "idx_prompt_runs_prompt_memory_project_created_at",
-            "ALTER TABLE prompt_runs ADD INDEX idx_prompt_runs_prompt_memory_project_created_at (prompt_memory_id, project, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_runs prompt memory project index")?;
-        if !existing.contains("prompt_run_tags") {
-            PromptRunTagMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_run_tags table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_run_tags",
-                "ALTER TABLE prompt_run_tags ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_run_tags primary key")?;
-        schema.ensure_index_exists(
-            "prompt_run_tags",
-            "idx_prompt_run_tags_run_type",
-            "ALTER TABLE prompt_run_tags ADD INDEX idx_prompt_run_tags_run_type (prompt_run_id, tag_type)",
-        )
-        .await
-        .context("failed to ensure prompt_run_tags run type index")?;
-        schema.ensure_index_exists(
-            "prompt_run_tags",
-            "idx_prompt_run_tags_project_type_value",
-            "ALTER TABLE prompt_run_tags ADD INDEX idx_prompt_run_tags_project_type_value (project, tag_type, tag_value, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_run_tags project type value index")?;
-        schema.ensure_index_exists(
-            "prompt_run_tags",
-            "idx_prompt_run_tags_memory_type_value",
-            "ALTER TABLE prompt_run_tags ADD INDEX idx_prompt_run_tags_memory_type_value (prompt_memory_id, tag_type, tag_value, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_run_tags memory type value index")?;
-        schema.ensure_index_exists(
-            "prompt_run_tags",
-            "idx_prompt_run_tags_type_value_created_at",
-            "ALTER TABLE prompt_run_tags ADD INDEX idx_prompt_run_tags_type_value_created_at (tag_type, tag_value, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_run_tags type value index")?;
-        if !existing.contains("prompt_memory_extract_jobs") {
-            PromptMemoryExtractJobMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_memory_extract_jobs table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_memory_extract_jobs",
-                "ALTER TABLE prompt_memory_extract_jobs ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_memory_extract_jobs primary key")?;
-        schema.ensure_index_exists(
-            "prompt_memory_extract_jobs",
-            "idx_prompt_memory_extract_jobs_fingerprint",
-            "ALTER TABLE prompt_memory_extract_jobs ADD INDEX idx_prompt_memory_extract_jobs_fingerprint (pool_fingerprint)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_extract_jobs fingerprint index")?;
-        schema.ensure_index_exists(
-            "prompt_memory_extract_jobs",
-            "idx_prompt_memory_extract_jobs_status_retry",
-            "ALTER TABLE prompt_memory_extract_jobs ADD INDEX idx_prompt_memory_extract_jobs_status_retry (status, next_retry_at, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_extract_jobs status retry index")?;
-        schema.ensure_index_exists(
-            "prompt_memory_extract_jobs",
-            "idx_prompt_memory_extract_jobs_project_status",
-            "ALTER TABLE prompt_memory_extract_jobs ADD INDEX idx_prompt_memory_extract_jobs_project_status (project, status, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_memory_extract_jobs project status index")?;
-        if !existing.contains("prompt_run_digest_jobs") {
-            PromptRunDigestJobMapper::bootstrap(db)
-                .await
-                .context("failed to bootstrap prompt_run_digest_jobs table")?;
-        }
-        schema
-            .ensure_primary_key_exists(
-                "prompt_run_digest_jobs",
-                "ALTER TABLE prompt_run_digest_jobs ADD PRIMARY KEY (id)",
-            )
-            .await
-            .context("failed to ensure prompt_run_digest_jobs primary key")?;
-        schema.ensure_index_exists(
-            "prompt_run_digest_jobs",
-            "idx_prompt_run_digest_jobs_status_retry",
-            "ALTER TABLE prompt_run_digest_jobs ADD INDEX idx_prompt_run_digest_jobs_status_retry (status, next_retry_at, created_at)",
-        )
-        .await
-        .context("failed to ensure prompt_run_digest_jobs status retry index")?;
-        schema.ensure_index_exists(
-            "prompt_run_digest_jobs",
-            "idx_prompt_run_digest_jobs_prompt_run",
-            "ALTER TABLE prompt_run_digest_jobs ADD INDEX idx_prompt_run_digest_jobs_prompt_run (prompt_run_id)",
-        )
-        .await
-        .context("failed to ensure prompt_run_digest_jobs prompt run index")?;
-        schema.ensure_index_exists(
-            "prompt_run_digest_jobs",
-            "idx_prompt_run_digest_jobs_project_status",
-            "ALTER TABLE prompt_run_digest_jobs ADD INDEX idx_prompt_run_digest_jobs_project_status (project, status, next_retry_at)",
-        )
-        .await
-        .context("failed to ensure prompt_run_digest_jobs project status index")?;
-        schema.drop_legacy_foreign_keys_and_align_charsets().await?;
+        SchemaBootstrap::new(db).run().await?;
         storage_log::timeline_bootstrap_completed();
         Ok(())
     }
@@ -500,7 +206,7 @@ impl TimelineWriteStore for MysqlStore {
         self.merge(request).await
     }
 
-    /// 初始化八张业务表，清理 prompt_runs 的历史外键并对齐字符集。
+    /// 复用当前 schema 初始化七张业务表，并执行已支持的非破坏性兼容升级。
     async fn bootstrap(&self) -> Result<()> {
         // A physical session owns any migration lock. Closing it also releases
         // the lock on error or cancellation, without returning it to the pool.
@@ -980,13 +686,20 @@ impl TimelineWriteStore for MysqlStore {
         Ok(())
     }
 
-    /// 按认领窗口的 ID 一次读取正文，保持时间与 ID 的升序。
+    /// 按认领窗口读取完整原文和摘要字段，省略无关 metadata 大字段。
     async fn get_prompt_runs_by_ids(&self, prompt_run_ids: &[Uuid]) -> Result<Vec<PromptRun>> {
         if prompt_run_ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.fetch(PromptRunReadQuery::by_ids_oldest(prompt_run_ids))
-            .await
+        PromptRunMapper::extraction_query(
+            &self.rb,
+            &PromptRunReadQuery::by_ids_oldest(prompt_run_ids),
+        )
+        .await
+        .context("failed to load extraction run originals and summary metadata")?
+        .into_iter()
+        .map(|row| row.into_domain())
+        .collect()
     }
 
     /// 读取单条 prompt_run，供兜底 job 处理时恢复原始上下文。
@@ -1307,11 +1020,20 @@ impl TimelineReadStore for MysqlStore {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(TimelineReadResult::PromptMemorySources(sources))
             }
-            q @ (TimelineReadQuery::PromptRuns(_) | TimelineReadQuery::RecallRuns(_)) => {
+            q @ (TimelineReadQuery::PromptRuns(_)
+            | TimelineReadQuery::RecallRuns(_)
+            | TimelineReadQuery::RecallRunSearch(_)
+            | TimelineReadQuery::RecallRunContext(_)) => {
                 let rows = match q {
                     TimelineReadQuery::PromptRuns(q) => PromptRunMapper::query(&self.rb, &q).await,
                     TimelineReadQuery::RecallRuns(q) => {
                         PromptRunMapper::recall_query(&self.rb, &q).await
+                    }
+                    TimelineReadQuery::RecallRunContext(q) => {
+                        PromptRunMapper::context_query(&self.rb, &q).await
+                    }
+                    TimelineReadQuery::RecallRunSearch(q) => {
+                        PromptRunMapper::search_query(&self.rb, &q).await
                     }
                     _ => unreachable!(),
                 }
@@ -1441,17 +1163,12 @@ mod tests {
         // Keep a typed clone to inspect the actual fast_pool settings, including
         // setters that would silently do nothing if their futures weren't awaited.
         let pool = DefaultPool::new_url(MysqlDriver {}, &config.url).unwrap();
-        let rb = RBatis::new();
-        rb.init_pool(pool.clone()).unwrap();
-        let store = MysqlStore {
-            rb,
-            options: config.url.parse().unwrap(),
-        };
-        store.configure_pool().await.unwrap();
+        MysqlStore::configure_pool(&pool).await;
         assert_eq!(pool.inner.get_max_open(), 8);
         assert_eq!(pool.inner.get_max_idle_conns(), 4);
         assert!(pool.inner.get_max_idle_conns() <= pool.inner.get_max_open());
-        assert_eq!(pool.inner.get_timeout_wait(), Some(Duration::from_secs(15)));
+        assert_eq!(pool.inner.get_timeout_wait(), Some(Duration::from_secs(120)));
+        assert_eq!(pool.inner.get_timeout_check(), Some(Duration::from_secs(120)));
         assert_eq!(
             format!("{:?}", pool.inner.manager.mode.get_mode()),
             "MaxLifetime(180s)"
@@ -1462,12 +1179,9 @@ mod tests {
 
     #[tokio::test]
     async fn application_managed_run_memory_links_have_lookup_and_deduplication_indexes() {
-        let db = RecordingExecutor::new(Ok(0), None);
-        PromptRunMapper::bootstrap(&db).await.unwrap();
-        PromptMemorySourceMapper::bootstrap(&db).await.unwrap();
-        let statements = db.statements.lock().unwrap();
-        let runs = &statements[0].0;
-        let sources = &statements[1].0;
+        let tables = crate::storage::schema::mysql_tables().unwrap();
+        let runs = &tables.iter().find(|t| t.name == "prompt_runs").unwrap().create_sql;
+        let sources = &tables.iter().find(|t| t.name == "prompt_memory_sources").unwrap().create_sql;
         assert!(runs.contains(
             "KEY idx_prompt_runs_prompt_memory_created_at (prompt_memory_id, created_at)"
         ));

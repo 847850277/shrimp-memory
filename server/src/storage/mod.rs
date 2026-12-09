@@ -1,6 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     sync::Arc,
+    time::Duration,
 };
 
 use anyhow::{bail, Result};
@@ -21,6 +22,7 @@ use crate::{
 pub(crate) mod mapper;
 pub(crate) mod model;
 mod mysql;
+pub(crate) mod schema;
 pub mod query;
 pub(crate) mod topic_consolidate;
 pub use topic_consolidate::{TopicConsolidation, TopicSnapshot};
@@ -28,6 +30,10 @@ pub(crate) mod sqlite;
 
 use crate::domain::governance::{CurateMemory, MergeTopics, TopicMergeResult};
 use mysql::MysqlStore;
+
+/// Shared deadline for database reads, connection acquisition/checks and lock waits.
+/// LLM budgets and connection retirement are separate policies.
+pub(crate) const DB_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
 #[allow(unused_imports)]
 pub use query::PromptRunReadQuery;
 pub(crate) use query::TypedTimelineQuery;
@@ -193,6 +199,8 @@ pub trait TimelineWriteStore: Send + Sync {
     ) -> Result<()>;
     async fn get_prompt_run(&self, prompt_run_id: Uuid) -> Result<Option<PromptRun>>;
     /// Load exactly these IDs, ordered by created_at ASC, id ASC.
+    /// Extraction-only read: complete original text with just the metadata summary fields.
+    /// Detail reads and digest generation must use the full run read APIs instead.
     async fn get_prompt_runs_by_ids(&self, prompt_run_ids: &[Uuid]) -> Result<Vec<PromptRun>>;
     async fn find_prompt_runs_without_active_tags(
         &self,

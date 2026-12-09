@@ -3,30 +3,40 @@ use serde::Serialize;
 use serde_json::Value;
 use uuid::Uuid;
 
+pub(crate) const PROMPT_MEMORY_TITLE_MAX_CHARS: usize = 500;
+pub(crate) const PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS: usize = 200;
+
+pub(crate) fn validate_prompt_memory_field_lengths(title: &str, scope_key: &str) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        title.chars().count() <= PROMPT_MEMORY_TITLE_MAX_CHARS,
+        "memory title exceeds {PROMPT_MEMORY_TITLE_MAX_CHARS} characters"
+    );
+    anyhow::ensure!(
+        scope_key.chars().count() <= PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS,
+        "memory scope_key exceeds {PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS} characters"
+    );
+    Ok(())
+}
+
 pub(crate) const PROMPT_MEMORY_TARGET_MIN_CHARS: usize = 500;
 pub(crate) const PROMPT_MEMORY_TARGET_MAX_CHARS: usize = 5_000;
 pub(crate) const PROMPT_MEMORY_SOFT_MAX_CHARS: usize = 7_000;
-// Count Unicode scalar values, not UTF-8 bytes or tokens. Stage-2 requests at
-// least PROMPT_MEMORY_DEDUP_MAX_TOKENS (16,384) output tokens; Stage-1 is capped
-// at PROMPT_MEMORY_EXTRACT_MAX_TOKENS (8,192). A 9,000-character body plus JSON
-// and explanatory fields is not guaranteed to fit either token budget. Aim
-// for <=5,000 and retain provider token-limit/retry handling.
+// Count Unicode scalar values, not UTF-8 bytes or tokens. Both stages use the
+// configured extraction output budget (default 32,768 tokens). A valid body
+// plus JSON and evidence is not guaranteed to fit that budget. Aim for
+// <=5,000 and reject truncated responses before validation or persistence.
 // The same hard limit applies to new cards and complete body replacements.
 pub(crate) const PROMPT_MEMORY_MAX_CHARS: usize = 9_000;
 
-/// Oversized legacy cards may compress without the old 50% floor deadlocking.
-/// At/above the soft limit, replacements must not continue growing either.
+/// Summaries may compress to any non-empty body; length cannot prove fact retention.
+/// At/above the soft limit, replacements must not continue growing.
 pub(crate) fn prompt_memory_revision_size_limits(old_chars: usize) -> (usize, usize) {
-    let min_chars = old_chars
-        .min(PROMPT_MEMORY_SOFT_MAX_CHARS)
-        .div_ceil(2)
-        .max(1);
     let max_chars = if old_chars >= PROMPT_MEMORY_SOFT_MAX_CHARS {
         old_chars.min(PROMPT_MEMORY_MAX_CHARS)
     } else {
         PROMPT_MEMORY_MAX_CHARS
     };
-    (min_chars, max_chars)
+    (1, max_chars)
 }
 
 #[derive(Debug, Serialize)]
@@ -110,6 +120,9 @@ impl PromptMemory {
     ) -> anyhow::Result<Self> {
         let mut next = self.clone();
         if let Some(candidate) = candidate {
+            validate_prompt_memory_field_lengths(&candidate.title, &candidate.scope_key)?;
+            candidate
+                .validate_for_write("update_memory", Some((self.id, self.revision_no)))?;
             anyhow::ensure!(self.project == candidate.project, "update project mismatch");
             anyhow::ensure!(
                 !candidate.title.trim().is_empty() && !candidate.prompt.trim().is_empty(),
@@ -137,6 +150,14 @@ impl PromptMemory {
                 next.metadata = serde_json::json!({"original_metadata": self.metadata});
             }
             next.metadata["history"] = Value::Array(history);
+            if let Some(selection) = candidate.metadata.get("selection") {
+                next.metadata["selection"] = selection.clone();
+            } else {
+                next.metadata.as_object_mut().unwrap().remove("selection");
+            }
+            // Obsolete receipts stay in the history snapshot, not on the new body.
+            next.metadata.as_object_mut().unwrap().remove("evidence");
+            next.metadata.as_object_mut().unwrap().remove("grounding");
             next.title = candidate.title.trim().to_owned();
             next.prompt = candidate.prompt.trim().to_owned();
             // Omitted explanatory text must never silently erase established context.

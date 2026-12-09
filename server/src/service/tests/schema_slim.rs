@@ -33,13 +33,13 @@ fn ddl_columns(sql: &str) -> BTreeMap<String, BTreeSet<String>> {
 }
 
 fn expected_schema() -> BTreeMap<String, BTreeSet<String>> {
-    ddl_columns(include_str!("../../../../docs/schema.mysql.sql"))
+    ddl_columns(crate::storage::schema::MYSQL)
 }
 
 #[test]
 fn canonical_mysql_and_sqlite_have_seven_tables_and_fifteen_memory_columns() {
     let mysql = expected_schema();
-    let sqlite = ddl_columns(include_str!("../../storage/sqlite/schema.sql"));
+    let sqlite = ddl_columns(crate::storage::schema::SQLITE);
     assert_eq!(mysql, sqlite);
     assert_eq!(mysql.len(), 7);
     assert!(!mysql.contains_key("prompt_memory_extract_cluster_freezes"));
@@ -79,6 +79,79 @@ async fn exercise(stores: &TimelineStores) -> Result<Uuid> {
         assert!(serde_json::to_value(&updated)?.get(field).is_none());
     }
     Ok(card.id)
+}
+
+async fn exercise_memory_field_limits(stores: &TimelineStores) -> Result<()> {
+    let mut card = sample_prompt_memory(
+        Uuid::new_v4(),
+        &"s".repeat(200),
+        &"记".repeat(500),
+        "完整记忆正文",
+    );
+    stores.writer.insert_prompt_memory(&card).await?;
+    let saved = stores.writer.get_prompt_memory(card.id).await?.unwrap();
+    assert_eq!(saved.title, card.title);
+    assert_eq!(saved.scope_key, card.scope_key);
+    crate::storage::model::PromptMemoryInsertModel::from_domain(&card)?;
+    let mut candidate = crate::domain::PromptMemoryCandidate {
+        id: card.id,
+        scope_key: card.scope_key.clone(),
+        project: card.project.clone(),
+        title: "改".repeat(500),
+        prompt: "更新后的完整记忆正文".into(),
+        rationale: None,
+        remark: None,
+        source_prompt_run_ids: vec![],
+        source_prompt_run_tag_ids: vec![],
+        confidence: None,
+        metadata: json!({}),
+        source_documents: vec![],
+        created_at: card.created_at,
+    };
+    let updated = stores
+        .writer
+        .update_prompt_memory_in_place(&saved, Some(&candidate), &[], &[])
+        .await?;
+    assert_eq!(updated.title, candidate.title);
+    assert_eq!(updated.scope_key, card.scope_key);
+    for (title, scope) in [
+        ("记".repeat(501), "s".repeat(200)),
+        ("记".repeat(500), "s".repeat(201)),
+    ] {
+        card.id = Uuid::new_v4();
+        card.title = title;
+        card.scope_key = scope;
+        assert!(stores.writer.insert_prompt_memory(&card).await.is_err());
+        assert!(crate::storage::model::PromptMemoryInsertModel::from_domain(&card).is_err());
+        assert!(stores.writer.get_prompt_memory(card.id).await?.is_none());
+        candidate.title = card.title.clone();
+        candidate.scope_key = card.scope_key.clone();
+        assert!(stores
+            .writer
+            .update_prompt_memory_in_place(&updated, Some(&candidate), &[], &[])
+            .await
+            .is_err());
+        assert_eq!(
+            stores
+                .writer
+                .get_prompt_memory(updated.id)
+                .await?
+                .unwrap()
+                .revision_no,
+            updated.revision_no
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_memory_field_limits_match_mysql_and_preserve_maximum_values() -> Result<()> {
+    let stores = build_timeline_stores(&StorageConfig::Sqlite(SqliteConfig {
+        path: ":memory:".into(),
+    }))
+    .await?;
+    stores.writer.bootstrap().await?;
+    exercise_memory_field_limits(&stores).await
 }
 
 #[tokio::test]
@@ -197,6 +270,19 @@ async fn mysql_slim_schema_contract() -> Result<()> {
         for c in columns { actual.entry(c.table_name).or_default().insert(c.column_name); }
         assert_eq!(actual, expected_schema());
         exercise(&stores).await?;
+        // Emulate an old installed schema, then verify automatic, non-destructive expansion.
+        raw.exec("ALTER TABLE prompt_memories MODIFY COLUMN title VARCHAR(255) NOT NULL, MODIFY COLUMN scope_key VARCHAR(128) NOT NULL", vec![]).await?;
+        let before = exercise(&stores).await?;
+        let original = stores.writer.get_prompt_memory(before).await?.unwrap();
+        stores.writer.bootstrap().await?;
+        let retained = stores.writer.get_prompt_memory(before).await?.unwrap();
+        assert_eq!(serde_json::to_value(&retained)?, serde_json::to_value(&original)?);
+        #[derive(serde::Deserialize)] struct Capacity { column_name: String, capacity: u64 }
+        let capacities: Vec<Capacity> = rbatis::decode(raw.query("SELECT COLUMN_NAME AS column_name,CHARACTER_MAXIMUM_LENGTH AS capacity FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='prompt_memories' AND COLUMN_NAME IN ('title','scope_key')", vec![]).await?)?;
+        let capacities: BTreeMap<_,_> = capacities.into_iter().map(|c| (c.column_name,c.capacity)).collect();
+        assert_eq!(capacities["title"], 500);
+        assert_eq!(capacities["scope_key"], 200);
+        exercise_memory_field_limits(&stores).await?;
         raw.exec("ALTER TABLE prompt_memories ADD COLUMN environment VARCHAR(64) NULL, ADD COLUMN fact_time DATETIME(6) NULL, ADD COLUMN verification_status VARCHAR(32) NOT NULL DEFAULT 'unknown'",vec![]).await?;
         raw.exec("CREATE TABLE prompt_memory_extract_cluster_freezes(id VARCHAR(36) PRIMARY KEY)",vec![]).await?;
         stores.writer.bootstrap().await?;

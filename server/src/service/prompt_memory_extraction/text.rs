@@ -39,6 +39,19 @@ pub(super) fn compact_text(value: &str, max_chars: usize) -> String {
     output
 }
 
+pub(super) fn normalize_memory_title(value: &str) -> String {
+    let normalized = collapse_whitespace(value);
+    let max = super::PROMPT_MEMORY_TITLE_MAX_CHARS;
+    if normalized.chars().count() <= max {
+        normalized
+    } else {
+        // Include the truncation marker in the storage limit.
+        let mut title = normalized.chars().take(max - 3).collect::<String>();
+        title.push_str("...");
+        title
+    }
+}
+
 pub(super) fn sanitize_card_references(value: &str) -> String {
     let without_chinese_refs = strip_chinese_card_references(value);
     let mut skip_next_card_number = false;

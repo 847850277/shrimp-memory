@@ -61,7 +61,7 @@ async fn bootstrap_pragmas_indexes_utc_decimal_and_persistence() -> Result<()> {
         store.run(move |db| {
             assert_eq!(db.pragma_query_value(None, "journal_mode", |r| r.get::<_,String>(0))?, mode);
             assert_eq!(db.pragma_query_value(None, "synchronous", |r| r.get::<_,i64>(0))?, 1);
-            assert_eq!(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_,i64>(0))?, 5000);
+            assert_eq!(db.pragma_query_value(None, "busy_timeout", |r| r.get::<_,i64>(0))?, 120_000);
             let tables:i64=db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0))?;
             assert_eq!(tables,7);
             let constraints:i64=db.query_row("SELECT count(*) FROM sqlite_schema s,pragma_foreign_key_list(s.name)

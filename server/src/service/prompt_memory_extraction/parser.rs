@@ -1,7 +1,10 @@
 use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{
-    text::{compact_text, extract_json_object, normalize_scope_key, sanitize_card_references},
+    text::{
+        compact_text, extract_json_object, normalize_memory_title, normalize_scope_key,
+        sanitize_card_references,
+    },
     types::{
         LlmPromptMemoryDedupResponse, LlmPromptMemoryLifecycleResponse,
         LlmPromptMemoryPoolResponse, PromptMemoryLifecycleDecision,
@@ -24,11 +27,11 @@ pub(super) fn parse_prompt_memory_pool_response(
 
     memory.title = memory
         .title
-        .map(|value| compact_text(&value, 120))
+        .map(|value| normalize_memory_title(&value))
         .filter(|value| !value.is_empty());
     memory.prompt = memory
         .prompt
-        .map(|value| super::text::collapse_whitespace(&value))
+        .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty());
     memory.rationale = memory
         .rationale
@@ -53,11 +56,6 @@ pub(super) fn parse_prompt_memory_pool_response(
         .map(|value| sanitize_card_references(&value))
         .map(|value| compact_text(&value, 300))
         .filter(|value| !value.is_empty());
-    memory.merge_reason = memory
-        .merge_reason
-        .map(|value| sanitize_card_references(&value))
-        .map(|value| compact_text(&value, 300))
-        .filter(|value| !value.is_empty());
     ensure!(
         memory.merge_prompt_memory_id.is_none(),
         "prompt memory extraction must not decide merge; merge belongs to dedup step"
@@ -79,6 +77,7 @@ pub(super) fn parse_prompt_memory_dedup_response(
             )
         })?;
 
+    decision.title = decision.title.map(|value| normalize_memory_title(&value));
     decision.decision = decision
         .decision
         .map(|value| normalize_dedup_decision(&value))

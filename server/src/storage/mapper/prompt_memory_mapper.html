@@ -1,28 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化提示词记忆表（完整知识卡片）。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS prompt_memories (
-            id VARCHAR(36) PRIMARY KEY COMMENT '提示记忆主键',
-            topic_id VARCHAR(36) NULL COMMENT '归属话题主键（memory_topics.id）',
-            revision_no INT UNSIGNED NOT NULL DEFAULT 1,
-            scope_key VARCHAR(128) NOT NULL COMMENT '记忆作用域标识',
-            project VARCHAR(128) NULL COMMENT '所属项目',
-            title VARCHAR(255) NOT NULL COMMENT '标题',
-            prompt MEDIUMTEXT NOT NULL COMMENT '提示词内容',
-            rationale TEXT NULL COMMENT '记录原因',
-            remark TEXT NULL COMMENT '备注',
-            status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '生命周期状态：active/deprecated/superseded/rejected',
-            invalid_at DATETIME(6) NULL COMMENT '失效时间；为空表示当前仍有效',
-            superseded_by VARCHAR(36) NULL COMMENT '替代它的新提示记忆主键',
-            metadata JSON NOT NULL COMMENT '扩展元数据',
-            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-            KEY idx_prompt_memories_project_topic_updated (project, topic_id, updated_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词记忆表（完整知识卡片）'
-    </update>
-
     <!-- 幂等写入一条提示词记忆记录（任务重试不重复报错）。 -->
     <insert id="insert">
         INSERT INTO prompt_memories (

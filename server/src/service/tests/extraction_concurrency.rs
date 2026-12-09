@@ -401,7 +401,7 @@ async fn project_claim_timeout_releases_the_lane_before_its_sibling_finishes() {
     assert!(error.is::<tokio::time::error::Elapsed>());
     let message = format!("{error:#}");
     assert!(message.contains("find_terminal_prompt_memory_extract_pool_fingerprints_by_project"));
-    assert!(message.contains("project=a-failing") && message.contains("30s"));
+    assert!(message.contains("project=a-failing") && message.contains("120s"));
     extractor.assert_idle_and_serial(2);
     {
         let activity = extractor.activity.lock().unwrap();

@@ -23,6 +23,7 @@ fn candidate(memory: &PromptMemory, prompt: String) -> PromptMemoryCandidate {
         source_prompt_run_tag_ids: vec![],
         confidence: Some(0.99),
         metadata: json!({}),
+        source_documents: Vec::new(),
         created_at: Utc::now(),
     }
 }
@@ -140,11 +141,6 @@ pub(super) async fn atomic_contract(
     let empty = candidate(&saved, " ".into());
     assert!(writer
         .update_prompt_memory_in_place(&saved, Some(&empty), &[], &[])
-        .await
-        .is_err());
-    let shrunk = candidate(&saved, "删除细节后的过短摘要".into());
-    assert!(writer
-        .update_prompt_memory_in_place(&saved, Some(&shrunk), &[], &[])
         .await
         .is_err());
     let first_ids = [runs[1].id];

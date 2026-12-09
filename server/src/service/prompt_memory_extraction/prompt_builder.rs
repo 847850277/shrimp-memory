@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 
+use anyhow::Result;
 use serde_json::json;
 
 use crate::domain::{
@@ -10,26 +11,25 @@ use crate::domain::{
 
 use super::text::compact_text;
 
-/// v1.0.0 摘要卡片选池：不暴露原始对话或额外限定字段。
+/// 摘要只作索引，完整原文直接参与正式提炼，不另加重写调用。
 pub(super) fn build_pool_user_prompt(
     prompt_runs: &[PromptRun],
     _prompt_run_tags: &[PromptRunTag],
     min_selected_runs: usize,
-    max_selected_runs: usize,
-) -> String {
+) -> Result<String> {
     let projects = prompt_runs
         .iter()
         .filter_map(|run| run.project.as_deref())
         .collect::<HashSet<_>>();
     let projects = projects.into_iter().collect::<Vec<_>>();
-    json!({
+    Ok(json!({
         "task": "extract_prompt_memory_candidate_from_pool",
         "project": projects.first().copied(),
         "constraints": {
             "candidate_pool_size": prompt_runs.len(),
             "select_exactly_one_theme": true,
             "min_selected_cards": min_selected_runs,
-            "max_selected_cards": max_selected_runs,
+            "max_selected_cards": prompt_runs.len(),
             "selected_card_ids_required": true,
             "skip_allowed": true,
             "target_table": "prompt_memories",
@@ -37,9 +37,14 @@ pub(super) fn build_pool_user_prompt(
             "scope_key_max_chars": super::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS
         },
         "card_size_budget": card_size_budget(),
+        "field_limits": field_limits(),
         "digest_cards": digest_cards_for_prompt_runs(prompt_runs),
+        "source_documents": super::select_for_match::source_documents(prompt_runs)?,
+        "workflow": ["read_originals", "select_records", "select_for_match", "summarize_matched_records"],
+        "summary_policy": summary_policy(),
+        "source_policy": source_policy(),
     })
-    .to_string()
+    .to_string())
 }
 
 /// 构造简洁知识卡片治理输入，保留完整正文和并发修订号。
@@ -50,16 +55,26 @@ pub(super) fn build_dedup_user_prompt(
     json!({
         "task": "govern_prompt_memory_candidate",
         "candidate_prompt_memory": prompt_memory_candidate_card(candidate),
+        "source_documents": candidate.source_documents,
+        "candidate_selection": {
+            "center": candidate.metadata["selection"]["center"],
+            "matched_card_ids": candidate.metadata["selection"]["matched_card_ids"],
+        },
+        "summary_policy": summary_policy(),
+        "source_policy": source_policy(),
+        "min_supported_sources": candidate.metadata["min_selected_runs"].as_u64().unwrap_or(3),
+        "selection_policy": "候选已通过同一中心点选材核对。默认采用全部匹配来源；若本次创建/融合只使用其中一部分，返回 selected_card_ids，必须复制 source_documents 的原始编号，不重新编号、不引入其他来源。最终使用来源不足 min_supported_sources 则 reject。无需返回 facts、quote、self_check 或 fact_coverage。",
         "similar_existing_prompt_memories": existing_prompt_memory_cards(
             existing_prompt_memories,
         ),
         "allowed_decisions": ["update_memory", "merge", "create", "reject"],
+        "field_limits": field_limits(),
         "card_size_budget": card_size_budget(),
         "two_layer_boundary": "一张 Memory 只承载一个具体子机制、接口契约、策略规则或排障主题；真正不同的子模块、独立故障域或长期并存且互不替代的环境方案可 create 兄弟卡，由后续独立 Topic Worker 聚合到业务大域。不要把整个项目写成一张总手册。",
         "decision_rules": {
             "update_memory": "同一对象、接口、流程或脚本的方案替换、状态推进、参数调整、版本适配及步骤/细节补充，在未超篇幅预算（< 7,000 字或可精炼容纳）时优先 update_memory。先精炼过时旧细节、合并重复，再返回完整正文，禁止纯增量拼接。达到软上限的旧卡不得继续变长；历史巨卡允许压缩，遵守输入的 update_min_chars/update_max_chars。",
             "merge": "同项目的旧卡片已完整覆盖全部事实，仅追加重复确认证据。",
-            "create": "没有相近旧卡时可新建；存在相近旧卡时，reason 必须写明最接近旧卡的 ID，以及为何无法在预算内精炼融合。此时仅当真正属于不同子模块/独立故障域，或旧卡 oversized=true 且候选有独立复用边界，或不同环境方案长期并存互不替代时才 create，并说明具体边界。同一具体机制的直接更新仍应精炼后 update_memory，不因字数多而复制同义卡。create 使用输入候选正文，不复制旧巨卡。",
+            "create": "没有相近旧卡时可新建；存在相近旧卡时，reason 必须写明最接近旧卡的 ID，以及为何无法在预算内精炼融合。此时仅当真正属于不同子模块/独立故障域，或旧卡 oversized=true 且候选有独立复用边界，或不同环境方案长期并存互不替代时才 create，并说明具体边界。同一具体机制的直接更新仍应精炼后 update_memory，不因字数多而复制同义卡。候选正确完整时省略正文字段直接沿用；若原文要求修正，返回完整 prompt 及需调整的 title/rationale/remark，不复制旧巨卡。",
             "reject": "临时噪声或无长期价值。"
         },
         "not_create_reasons": "“旧卡未覆盖新增细节 / 新字段 / 新章节”不能单独作为 create 理由；“版本升级 / 参数适配 / 融合工作较多”不构成 create 理由。“新方案整体替代旧方案 / 新旧结论相反”属于直接演进替换，应 update_memory 用一句话交代旧方案并写出最新真相，不属于长期并存的独立分支。",
@@ -70,6 +85,22 @@ pub(super) fn build_dedup_user_prompt(
         ],
     })
     .to_string()
+}
+
+fn field_limits() -> serde_json::Value {
+    json!({
+        "unit": "Unicode characters",
+        "title_max_chars": super::PROMPT_MEMORY_TITLE_MAX_CHARS,
+        "scope_key_max_chars": super::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS,
+    })
+}
+
+fn summary_policy() -> &'static str {
+    "在本次正式调用内对照完整原文核对总结：准确完整则直接采用，仅修正遗漏或不准确部分，返回最终可保存的正文和相匹配的事实依据。允许同义表述，不按逐字相同判断正确；保留方向、否定、条件、数量和计划/实现/验证状态。仅使用匹配通过的原文，缺失请求不妨碍使用有效回复，但不能补造用户意图；依据不足则保留待确认边界或跳过，不编造。不要求逐句引文或单独自查表。"
+}
+
+fn source_policy() -> &'static str {
+    "先读完整原文，确定一个具体中心点并初选 selected_card_ids；select_for_match 复核后只保留围绕该中心点的 matched_card_ids，再根据这些记录归纳。相互补充、推进、纠正可以同组，仅同项目或词语相似不算匹配。最终匹配列表只能是初选的子集；没有合格的一组或不足最小数量则结束本轮，不写记忆、不消费来源。缺失请求按缺失处理，仍可使用有效回复；摘要和占位符不能补充不存在的原文。"
 }
 
 fn card_size_budget() -> serde_json::Value {
@@ -92,6 +123,18 @@ pub(super) fn build_size_feedback(error: &PromptMemorySizeError, governance: boo
         },
         "rejected_body": error,
         "card_size_budget": card_size_budget(),
+    }).to_string()
+}
+
+pub(super) fn build_truncation_feedback(max_tokens: u32, governance: bool) -> String {
+    json!({
+        "output_truncation_feedback": "上一轮模型因输出 token 上限停止，返回内容不完整，结果未入库、来源未消费。请在当前预算内重新返回完整 JSON，不续写或拼接上一轮残片。压缩重复表述，保留匹配中心点的关键内容、条件和状态；为 select_for_match、来源编号和 JSON 结尾留出空间。",
+        "max_output_tokens": max_tokens,
+        "instruction": if governance {
+            "重新核对原始候选与目标旧卡，update_memory 返回精炼后的完整正文，不能只返回增量；若无法安全融合，按原有决策规则处理，不伪造依据或省略核对。"
+        } else {
+            "只归纳一个具体知识点；必要时缩小主题范围并同步重新选择匹配来源和正文，不截断正文或只删除来源编号。证据不足时返回 skip_reason。"
+        },
     }).to_string()
 }
 

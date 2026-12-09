@@ -13,19 +13,22 @@ fn draft(target: &PromptMemory, chars: usize) -> PromptMemoryCandidate {
     .unwrap() else {
         panic!("candidate expected");
     };
+    // This fixture isolates size policy; evidence validation has separate pipeline tests.
+    candidate.metadata["source"] = json!("size_guard_fixture");
+    candidate.metadata.as_object_mut().unwrap().remove("selection");
     candidate.project = target.project.clone();
     candidate.scope_key = target.scope_key.clone();
     candidate
 }
 
 #[test]
-fn normal_cards_keep_the_fifty_percent_shrinkage_guard_in_unicode_chars() {
+fn concise_revisions_are_not_rejected_by_the_old_body_length() {
     for old_chars in [1, 999, 2_000, PROMPT_MEMORY_SOFT_MAX_CHARS] {
         let old = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
-        let mut candidate = draft(&old, old_chars.div_ceil(2));
+        let mut candidate = draft(&old, 1);
         let next = old.next_revision(Some(&candidate)).unwrap();
-        assert_eq!(next.prompt.chars().count(), old_chars.div_ceil(2));
-        candidate.prompt.pop();
+        assert_eq!(next.prompt.chars().count(), 1);
+        candidate.prompt = " \n\t".into();
         assert!(old.next_revision(Some(&candidate)).is_err());
     }
 }
@@ -55,7 +58,7 @@ fn legacy_giant_cards_can_compress_without_losing_audit_or_curation() {
         old.topic_id = Some(Uuid::new_v4());
         old.rationale = Some("保留用途".into());
         old.remark = Some("保留边界".into());
-        for new_chars in [3_500, 5_000, 7_000, 8_000, PROMPT_MEMORY_MAX_CHARS] {
+        for new_chars in [1, 500, 3_499, 5_000, 7_000, 8_000, PROMPT_MEMORY_MAX_CHARS] {
             if new_chars > old_chars {
                 continue;
             }
@@ -69,8 +72,6 @@ fn legacy_giant_cards_can_compress_without_losing_audit_or_curation() {
             assert_eq!(next.rationale, old.rationale);
             assert_eq!(next.remark, old.remark);
         }
-        let too_short = draft(&old, 3_499);
-        assert!(old.next_revision(Some(&too_short)).is_err());
         // Confirmations can still append evidence without rewriting a legacy body.
         let merged = old.next_revision(None).unwrap();
         assert_eq!(merged.prompt, old.prompt);
@@ -113,17 +114,17 @@ fn prompt_budget_and_per_card_limits_match_validation_without_truncating_legacy_
     assert_eq!(budget["soft_max_chars"], 7_000);
     assert_eq!(budget["hard_max_chars"], 9_000);
     let (runs, tags) = tagged_pool(3);
-    let pool: Value = serde_json::from_str(&build_pool_user_prompt(&runs, &tags, 3, 10)).unwrap();
+    let pool: Value = serde_json::from_str(&build_pool_user_prompt(&runs, &tags, 3).unwrap()).unwrap();
     assert_eq!(pool["card_size_budget"], *budget);
     let cards = &input["similar_existing_prompt_memories"];
     assert_eq!(cards[0]["prompt_chars"], 5);
     assert_eq!(cards[0]["oversized"], false);
-    assert_eq!(cards[0]["update_min_chars"], 3);
+    assert_eq!(cards[0]["update_min_chars"], 1);
     assert_eq!(cards[1]["oversized"], true);
     assert_eq!(cards[1]["update_max_chars"], 7_000);
     assert_eq!(cards[2]["prompt_chars"], 10_000);
     assert_eq!(cards[2]["oversized"], true);
-    assert_eq!(cards[2]["update_min_chars"], 3_500);
+    assert_eq!(cards[2]["update_min_chars"], 1);
     assert_eq!(cards[2]["update_max_chars"], 9_000);
     assert_eq!(cards[2]["prompt"], giant.prompt);
     assert_eq!(input["candidate_prompt_memory"]["prompt_chars"], 500);
@@ -243,13 +244,13 @@ async fn sqlite_rechecks_size_before_consuming_runs_and_preserves_legacy_history
     assert!(run.memory_extracted_at.is_none());
     assert!(run.prompt_memory_id.is_none());
 
-    candidate.prompt = "新".repeat(5_000);
+    candidate.prompt = "保留有效条件与当前结论，合并重复描述。".into();
     let saved = stores
         .writer
         .update_prompt_memory_in_place(&old, Some(&candidate), &[runs[0].id], &[])
         .await?;
     assert_eq!(saved.revision_no, old.revision_no + 1);
-    assert_eq!(saved.prompt.chars().count(), 5_000);
+    assert_eq!(saved.prompt, candidate.prompt);
     assert_eq!(saved.metadata["history"][0]["prompt"], old.prompt);
     let run = stores
         .reader
@@ -264,7 +265,15 @@ async fn sqlite_rechecks_size_before_consuming_runs_and_preserves_legacy_history
 
 // Real local HTTP responses exercise parsing, validation and request feedback
 // together, including the original source IDs retained across failed attempts.
-async fn mock_llm(
+pub(super) async fn mock_llm(
+    responses: Vec<Value>,
+) -> Result<(LlmDigestConfig, tokio::task::JoinHandle<Result<Vec<Value>>>)> {
+    mock_llm_completions(responses.into_iter().map(|response|
+        json!({"choices":[{"message":{"content":response.to_string()}}]})
+    ).collect()).await
+}
+
+pub(super) async fn mock_llm_completions(
     responses: Vec<Value>,
 ) -> Result<(LlmDigestConfig, tokio::task::JoinHandle<Result<Vec<Value>>>)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
@@ -298,8 +307,7 @@ async fn mock_llm(
                     }
                 }
             }
-            let body =
-                json!({"choices":[{"message":{"content":response.to_string()}}]}).to_string();
+            let body = response.to_string();
             socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).as_bytes()).await?;
         }
         Ok(requests)
@@ -331,11 +339,12 @@ async fn govern(
         max_attempts: 2,
         ..Default::default()
     };
-    let result = dedupe_candidate_with_llm_using_prompt(
+    let result = dedupe_candidate_with_llm(
         &config,
         &client,
         &config.chat_completions_url()?,
         candidate,
+        &[],
         &[target],
         &job,
         Some(
@@ -349,7 +358,7 @@ async fn govern(
     .await;
     let requests = server.await??;
     for request in &requests {
-        assert_eq!(request["max_tokens"], 16_384);
+        assert_eq!(request["max_tokens"], 32_768);
     }
     Ok((result, requests))
 }
@@ -410,14 +419,13 @@ async fn oversized_update_retries_with_feedback_and_can_create_the_original_cand
 
 #[tokio::test]
 async fn invalid_updates_retry_and_converge_to_a_complete_compressed_revision() -> Result<()> {
-    // Hard limit, soft-limit growth, and legacy/ordinary suspicious shrinkage all
-    // produce actionable feedback rather than escaping the provider retry loop.
+    // Hard limit, soft-limit growth and empty bodies still produce retry feedback.
     for (old_chars, rejected_chars, corrected_chars) in [
         (10_000, 9_001, 5_000),
-        (13_031, 3_499, 3_500),
+        (13_031, 0, 500),
         (7_000, 7_001, 5_000),
         (7_200, 8_000, 5_000),
-        (2_000, 999, 1_000),
+        (2_000, 0, 100),
     ] {
         let target = build_test_memory(Uuid::new_v4(), "同一机制", &"旧".repeat(old_chars));
         let candidate = draft(&target, 800);
@@ -472,11 +480,12 @@ async fn repeated_oversized_updates_fail_without_consuming_sources_or_falling_ba
 #[tokio::test]
 async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Result<()> {
     let (config, server) = mock_llm(vec![
-        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"旧".repeat(9_001)}),
-        json!({"selected_card_ids":[1,2,3],"title":"同一机制","prompt":"新".repeat(5_000)}),
+        super::select_for_match::matched_response(&"旧".repeat(9_001), 3),
+        super::select_for_match::matched_response(&"新".repeat(5_000), 3),
     ])
     .await?;
-    let (runs, tags) = tagged_pool(3);
+    let (mut runs, tags) = tagged_pool(3);
+    for run in &mut runs { run.response_text = Some("新".repeat(5_000)); }
     let result = extract_pool_with_llm_using_prompt(
         &config,
         &PromptMemoryExtractJobConfig {
@@ -492,6 +501,7 @@ async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Res
             "/../prompts/prompt_memory_extract.md"
         ))
         .into(),
+        None,
     )
     .await?;
     let Some(PromptMemoryPoolExtraction::Create(candidate)) = result else {
@@ -504,7 +514,7 @@ async fn oversized_stage_one_candidate_retries_before_any_create_bypass() -> Res
     );
     let requests = server.await??;
     for request in &requests {
-        assert_eq!(request["max_tokens"], 8_192);
+        assert_eq!(request["max_tokens"], 16_384);
     }
     let feedback = feedback(&requests);
     assert_eq!(feedback["rejected_body"]["prompt_chars"], 9_001);

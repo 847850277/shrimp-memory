@@ -14,8 +14,60 @@ fn candidate(project: &str) -> PromptMemoryCandidate {
         source_prompt_run_tag_ids: vec![],
         confidence: None,
         metadata: json!({}),
+        source_documents: Vec::new(),
         created_at: Utc::now(),
     }
+}
+
+#[tokio::test]
+async fn unvalidated_automatic_candidates_cannot_create_update_or_merge() -> Result<()> {
+    let db = Arc::new(SqliteStore::open(":memory:").await?);
+    db.bootstrap().await?;
+    let service = MemoryService::new(db.clone());
+    let project = "shrimp-memory";
+    let job = build_prompt_memory_extract_job(project, &[], &Default::default(), Utc::now());
+    let seed = candidate(project);
+    let id = seed.id;
+    service
+        .apply_prompt_memory_pool_extraction(
+            "test",
+            project,
+            &job,
+            &[],
+            PromptMemoryPoolExtraction::Create(seed),
+        )
+        .await?;
+    let before = db.get_prompt_memory(id).await?.unwrap();
+    let mut bad = candidate(project);
+    bad.metadata = json!({"source":"llm_pool_worker"});
+    for action in [
+        PromptMemoryPoolExtraction::Create(bad.clone()),
+        PromptMemoryPoolExtraction::UpdateMemory(PromptMemoryUpdateCandidate {
+            candidate: bad.clone(),
+            target_prompt_memory_id: id,
+            expected_revision_no: 1,
+            reason: None,
+            confidence: None,
+        }),
+        PromptMemoryPoolExtraction::MergeIntoExisting(PromptMemoryMergeCandidate {
+            candidate: bad.clone(),
+            prompt_memory_id: id,
+            expected_revision_no: 1,
+            reason: None,
+            confidence: None,
+        }),
+    ] {
+        assert!(service
+            .apply_prompt_memory_pool_extraction("test", project, &job, &[], action)
+            .await
+            .is_err());
+        assert!(db.get_prompt_memory(bad.id).await?.is_none());
+        let after = db.get_prompt_memory(id).await?.unwrap();
+        assert_eq!(after.prompt, before.prompt);
+        assert_eq!(after.revision_no, before.revision_no);
+        assert_eq!(after.metadata, before.metadata);
+    }
+    Ok(())
 }
 
 #[tokio::test]

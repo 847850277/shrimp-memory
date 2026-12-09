@@ -7,6 +7,7 @@ WORKDIR /app
 
 COPY Cargo.toml Cargo.lock ./
 COPY prompts ./prompts
+COPY docs/schema.mysql.sql ./docs/schema.mysql.sql
 COPY server ./server
 COPY bin ./bin
 

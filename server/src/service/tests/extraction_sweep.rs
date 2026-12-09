@@ -254,7 +254,13 @@ pub(super) fn select_theme(
     } else {
         json!({"selected_card_ids": cards, "topic_key": theme, "title": theme, "prompt": "记录支持的结论"})
     };
-    extract_test_selection(runs, tags, response).map(Some)
+    let mut extraction = extract_test_selection(runs, tags, response)?;
+    if let PromptMemoryPoolExtraction::Create(candidate) = &mut extraction {
+        // This deterministic fake exercises scheduling, not the production LLM path.
+        candidate.metadata["source"] = json!("test_fixture");
+        candidate.metadata.as_object_mut().unwrap().remove("selection");
+    }
+    Ok(Some(extraction))
 }
 
 #[tokio::test]
@@ -495,7 +501,7 @@ fn lightweight_refs_preserve_existing_pool_fingerprints_and_job_boundaries() {
     let job = build_prompt_memory_extract_job("project", &refs, &config, Utc::now());
     // Body and reference windows use the same current extraction prompt version.
     let key = format!(
-        "prompt_memory_extract_pool:prompt_memory_extract_v5_decoupled:project:16:3:8:{}",
+        "prompt_memory_extract_pool:{PROMPT_MEMORY_EXTRACT_PROMPT_VERSION}:project:16:3:16:{}",
         ids[..16]
             .iter()
             .map(Uuid::to_string)
@@ -684,6 +690,7 @@ async fn full_sweep_drains_multiple_projects_and_regroups_unselected_evidence_in
                         source_prompt_run_tag_ids: vec![],
                         confidence: None,
                         metadata: json!({}),
+                        source_documents: Vec::new(),
                         created_at: Utc::now(),
                     },
                     expected_revision_no: 1,

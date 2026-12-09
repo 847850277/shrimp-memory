@@ -60,13 +60,6 @@ impl PromptMemoryMapper {
 
 #[rbatis::html_sql("src/storage/mapper/prompt_memory_mapper.html")]
 impl PromptMemoryMapper {
-    /// 初始化 `prompt_memories` 表。
-    pub(crate) async fn bootstrap(
-        rb: &dyn rbatis::executor::Executor,
-    ) -> Result<rbatis::rbdc::db::ExecResult, rbatis::Error> {
-        rbatis::impled!()
-    }
-
     /// 插入一条原始提示记忆记录。
     pub(crate) async fn insert(
         rb: &dyn rbatis::executor::Executor,

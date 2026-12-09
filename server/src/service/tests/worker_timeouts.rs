@@ -129,7 +129,7 @@ async fn digest_execution_and_failure_writeback_are_bounded_and_recover() {
             &error,
             "process_claimed_prompt_run_digest_job",
             start.elapsed(),
-            if stall_writeback { 630 } else { 600 },
+            if stall_writeback { 720 } else { 600 },
         );
         if stall_writeback {
             assert!(format!("{error:#}").contains("mark_prompt_run_digest_job_failed"));
@@ -163,18 +163,18 @@ fn assert_timeout(error: &anyhow::Error, operation: &str, elapsed: Duration, sec
 #[tokio::test(start_paused = true)]
 async fn extract_scan_and_each_claim_db_call_timeout_then_next_sweep_succeeds() {
     for (operation, seconds) in [
-        ("find_prompt_run_projects_without_prompt_memory", 60),
+        ("find_prompt_run_projects_without_prompt_memory", 120),
         (
             "find_oldest_prompt_run_pool_refs_without_prompt_memory_by_project",
-            30,
+            120,
         ),
         (
             "find_terminal_prompt_memory_extract_pool_fingerprints_by_project",
-            30,
+            120,
         ),
-        ("upsert_prompt_memory_extract_job", 30),
-        ("claim_prompt_memory_extract_job", 30),
-        ("get_prompt_runs_by_ids", 30),
+        ("upsert_prompt_memory_extract_job", 120),
+        ("claim_prompt_memory_extract_job", 120),
+        ("get_prompt_runs_by_ids", 120),
     ] {
         let store = Arc::new(RecordingTimelineStore::default());
         let ids = seed_runs(&store, "timeout-project", 3);
@@ -196,14 +196,17 @@ async fn extract_scan_and_each_claim_db_call_timeout_then_next_sweep_succeeds() 
             .run_prompt_memory_extract_job_sweep(&config, &extractor, "recovery-test")
             .await
             .unwrap_err();
-        let context = if seconds == 60 {
+        let project_scan = operation == "find_prompt_run_projects_without_prompt_memory";
+        let context = if project_scan {
             "pending_extract_projects"
+        } else if operation != "get_prompt_runs_by_ids" {
+            "claim_next_extract_pool"
         } else {
             operation
         };
         assert_timeout(&error, context, start.elapsed(), seconds);
         assert!(format!("{error:#}").contains("recovery-test"));
-        if seconds == 30 {
+        if operation == "get_prompt_runs_by_ids" {
             assert!(format!("{error:#}").contains("timeout-project"));
         }
         assert_eq!(
@@ -228,6 +231,30 @@ async fn extract_scan_and_each_claim_db_call_timeout_then_next_sweep_succeeds() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn extraction_original_read_can_take_longer_than_the_old_thirty_second_budget() {
+    let store = Arc::new(RecordingTimelineStore::default());
+    let ids = seed_runs(&store, "large-originals", 3);
+    store.stalls.lock().unwrap().insert(
+        "get_prompt_runs_by_ids",
+        StoreStall::Delay(Duration::from_secs(90)),
+    );
+    let service = MemoryService::new(store.clone());
+    let extractor = MockExtractor(|runs: &[PromptRun], tags: &[PromptRunTag]| {
+        select_theme(runs, tags, "request")
+    });
+    let start = Instant::now();
+    service
+        .run_prompt_memory_extract_job_sweep(&Default::default(), &extractor, "large-read-test")
+        .await
+        .unwrap();
+    assert_eq!(start.elapsed(), Duration::from_secs(90));
+    let state = store.state.lock().unwrap();
+    assert_eq!(state.extracted_prompt_runs, ids);
+    assert_eq!(state.extract_jobs[0].status, "succeeded");
+    assert_eq!(state.extract_jobs[0].attempt_count, 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
     let store = Arc::new(RecordingTimelineStore::default());
     store.stalls.lock().unwrap().insert(
@@ -246,7 +273,7 @@ async fn aggregate_claim_deadline_bounds_many_individually_healthy_db_calls() {
         )
         .await
         .unwrap_err();
-    assert_timeout(&error, "claim_next_extract_pool", start.elapsed(), 180);
+    assert_timeout(&error, "claim_next_extract_pool", start.elapsed(), 120);
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 0);
     store.stalls.lock().unwrap().clear();
     let ids = seed_runs(&store, "recovered", 3);
@@ -344,11 +371,11 @@ async fn extract_failure_writeback_is_bounded_and_preserves_original_timeout() {
         &error,
         "mark_prompt_memory_extract_job_failed",
         start.elapsed(),
-        630,
+        720,
     );
     let message = format!("{error:#}");
     assert!(message.contains("process_claimed_prompt_memory_extract_job"));
-    assert!(message.contains("600s") && message.contains("30s"));
+    assert!(message.contains("600s") && message.contains("120s"));
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 0);
     store.stalls.lock().unwrap().clear();
     // The inaccessible job remains leased; unrelated work must still progress.
@@ -386,7 +413,7 @@ async fn actual_extract_worker_continues_on_next_tick_after_scan_timeout() {
     });
     tokio::task::yield_now().await;
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::time::advance(Duration::from_secs(120)).await;
     tokio::task::yield_now().await;
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 0);
     assert!(!task.is_finished());
@@ -411,8 +438,8 @@ async fn digest_and_lifecycle_sweeps_recover_after_stalled_store_calls() {
     let service = MemoryService::new(store.clone());
     let digest_config = test_config().prompt_run_digest_jobs;
     for (operation, seconds) in [
-        ("find_prompt_runs_without_active_tags", 60),
-        ("claim_prompt_run_digest_jobs", 30),
+        ("find_prompt_runs_without_active_tags", 120),
+        ("claim_prompt_run_digest_jobs", 120),
     ] {
         store
             .stalls
@@ -449,7 +476,7 @@ async fn digest_and_lifecycle_sweeps_recover_after_stalled_store_calls() {
         &error,
         "find_prompt_memory_projects_with_active_memories",
         start.elapsed(),
-        60,
+        120,
     );
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 0);
     store.stalls.lock().unwrap().clear();
@@ -486,7 +513,7 @@ async fn lifecycle_sweep_deadline_bounds_many_individually_healthy_db_calls() {
         &error,
         "run_prompt_memory_lifecycle_job_sweep",
         start.elapsed(),
-        780,
+        720,
     );
     assert_eq!(store.stalled_calls.load(Ordering::SeqCst), 0);
     store.stalls.lock().unwrap().clear();

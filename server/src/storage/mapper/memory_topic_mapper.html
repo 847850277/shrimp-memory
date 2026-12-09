@@ -1,23 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化记忆话题表。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS memory_topics (
-            id VARCHAR(36) PRIMARY KEY COMMENT '话题主键（按 project + topic_key 确定性生成）',
-            project VARCHAR(128) NOT NULL COMMENT '所属项目标识',
-            topic_key VARCHAR(128) NOT NULL COMMENT '归一化话题标识',
-            title VARCHAR(255) NOT NULL COMMENT '人类可读话题名称',
-            description TEXT NULL COMMENT '话题范围说明',
-            status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '状态：active / archived',
-            metadata JSON NOT NULL COMMENT '扩展元数据',
-            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-            UNIQUE KEY uk_memory_topics_project_key (project, topic_key),
-            KEY idx_memory_topics_project_updated (project, updated_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='记忆话题表'
-    </update>
-
     <!-- 幂等写入或刷新话题。 -->
     <insert id="upsert">
         INSERT INTO memory_topics (

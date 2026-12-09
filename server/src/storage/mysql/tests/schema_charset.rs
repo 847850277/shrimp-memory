@@ -30,8 +30,11 @@ struct Catalog {
     tables: BTreeMap<String, Table>,
     foreign_keys: BTreeSet<&'static str>,
     missing_columns: bool,
+    missing_indexes: BTreeSet<String>,
     fail_conversion: Option<&'static str>,
     concurrent_repair: bool,
+    memory_field_lengths: BTreeMap<String, u64>,
+    fail_memory_widen: Option<&'static str>,
 }
 
 // Exercise the production bootstrap entry point against an in-memory catalog.
@@ -52,8 +55,11 @@ impl SchemaDb {
                     .collect(),
                 foreign_keys: foreign_keys.iter().copied().collect(),
                 missing_columns: false,
+                missing_indexes: BTreeSet::new(),
                 fail_conversion: None,
                 concurrent_repair: false,
+                memory_field_lengths: [("title".into(), 500), ("scope_key".into(), 200)].into(),
+                fail_memory_widen: None,
             }),
         }
     }
@@ -154,8 +160,23 @@ impl Executor for SchemaDb {
                     *table = Table::default();
                 }
                 catalog.foreign_keys.clear();
+                catalog.missing_indexes.clear();
+                catalog.memory_field_lengths =
+                    [("title".into(), 500), ("scope_key".into(), 200)].into();
             }
             count(1)
+        } else if sql.contains("FROM information_schema.STATISTICS") {
+            let name = args[1].as_str().unwrap();
+            count(u64::from(!catalog.missing_indexes.contains(name)))
+        } else if sql.contains("CHARACTER_MAXIMUM_LENGTH >= ?") {
+            assert!(
+                sql.contains("TABLE_SCHEMA = DATABASE()")
+                    && sql.contains("TABLE_NAME = 'prompt_memories'")
+            );
+            count(u64::from(
+                catalog.memory_field_lengths[args[0].as_str().unwrap()]
+                    >= args[1].as_u64().unwrap(),
+            ))
         } else {
             assert!(sql.starts_with("SELECT COUNT(*)") && sql.contains("information_schema."));
             count(u64::from(
@@ -191,6 +212,32 @@ impl Executor for SchemaDb {
                 return Box::pin(std::future::ready(Err("simulated DDL failure".into())));
             }
             *catalog.tables.get_mut(name).unwrap() = Table::default();
+        } else if sql.starts_with("ALTER TABLE prompt_memories MODIFY COLUMN ") {
+            let column = sql.split_whitespace().nth(5).unwrap();
+            if catalog.fail_memory_widen == Some(column) {
+                return Box::pin(std::future::ready(Err("simulated widening failure".into())));
+            }
+            let capacity = sql
+                .split_whitespace()
+                .nth(6)
+                .unwrap()
+                .trim_start_matches("VARCHAR(")
+                .trim_end_matches(')')
+                .parse::<u64>()
+                .unwrap();
+            assert!(capacity > catalog.memory_field_lengths[column]);
+            catalog.memory_field_lengths.insert(column.into(), capacity);
+        } else if sql.contains(" ADD KEY ") || sql.contains(" ADD UNIQUE KEY ") {
+            let definition = sql.split_once(" ADD ").unwrap().1;
+            let name = definition
+                .strip_prefix("UNIQUE ")
+                .unwrap_or(definition)
+                .strip_prefix("KEY ")
+                .unwrap()
+                .split_whitespace()
+                .next()
+                .unwrap();
+            assert!(catalog.missing_indexes.remove(name));
         } else if sql.starts_with("CREATE TABLE IF NOT EXISTS ") {
             let name = sql.split_whitespace().nth(5).unwrap();
             catalog.tables.insert(name.into(), Table::default());
@@ -229,6 +276,43 @@ async fn aligned_schema_is_read_only_and_does_not_take_a_migration_lock() {
     assert!(sql
         .iter()
         .all(|s| s.starts_with("SELECT ") && !s.contains("GET_LOCK")));
+}
+
+#[tokio::test]
+async fn missing_indexes_use_canonical_definitions_and_recheck_after_the_lock() {
+    for concurrent in [false, true] {
+        let db = SchemaDb::new(&[]);
+        {
+            let mut catalog = db.catalog.lock().unwrap();
+            catalog.missing_indexes = [
+                "uk_memory_topics_project_key".into(),
+                "idx_prompt_runs_session_created_at".into(),
+            ]
+            .into();
+            catalog.concurrent_repair = concurrent;
+        }
+        MysqlStore::bootstrap_schema(&db).await.unwrap();
+        let sql = db.statements();
+        let lock = sql.iter().position(|s| s.contains("GET_LOCK")).unwrap();
+        let changes = sql
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.starts_with("ALTER TABLE "))
+            .collect::<Vec<_>>();
+        if concurrent {
+            assert!(changes.is_empty());
+        } else {
+            assert_eq!(changes.len(), 2);
+            assert!(changes.iter().all(|(index, _)| *index > lock));
+            assert_eq!(changes[0].1, "ALTER TABLE memory_topics ADD UNIQUE KEY uk_memory_topics_project_key (project, topic_key)");
+            assert_eq!(changes[1].1, "ALTER TABLE prompt_runs ADD KEY idx_prompt_runs_session_created_at (session_id, created_at)");
+        }
+        MysqlStore::bootstrap_schema(&db).await.unwrap();
+        assert!(db
+            .statements()
+            .iter()
+            .all(|s| s.starts_with("SELECT ") && !s.contains("GET_LOCK")));
+    }
 }
 
 #[tokio::test]
@@ -317,10 +401,60 @@ async fn bootstrap_rechecks_after_a_concurrent_schema_repair() {
     let db = SchemaDb::new(&[LEGACY_FK]);
     db.legacy("prompt_memories");
     db.catalog.lock().unwrap().concurrent_repair = true;
+    db.catalog.lock().unwrap().memory_field_lengths =
+        [("title".into(), 255), ("scope_key".into(), 128)].into();
     MysqlStore::bootstrap_schema(&db).await.unwrap();
     let sql = db.statements();
     assert_eq!(sql.iter().filter(|s| s.contains("GET_LOCK")).count(), 1);
     assert!(sql.iter().all(|s| s.starts_with("SELECT ")));
+}
+
+#[tokio::test]
+async fn memory_field_expansion_is_locked_idempotent_and_never_shrinks() {
+    let db = SchemaDb::new(&[]);
+    db.catalog.lock().unwrap().memory_field_lengths =
+        [("title".into(), 255), ("scope_key".into(), 128)].into();
+    MysqlStore::bootstrap_schema(&db).await.unwrap();
+    let sql = db.statements();
+    let lock = sql.iter().position(|s| s.contains("GET_LOCK")).unwrap();
+    let changes: Vec<_> = sql
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.starts_with("ALTER "))
+        .collect();
+    assert_eq!(changes.len(), 2);
+    assert!(changes.iter().all(|(i, _)| *i > lock));
+    assert!(changes[0].1.contains("scope_key VARCHAR(200)"));
+    assert!(changes[1].1.contains("title VARCHAR(500)"));
+    for wider in [false, true] {
+        if wider {
+            db.catalog.lock().unwrap().memory_field_lengths =
+                [("title".into(), 800), ("scope_key".into(), 400)].into();
+        }
+        MysqlStore::bootstrap_schema(&db).await.unwrap();
+        assert!(db
+            .statements()
+            .iter()
+            .all(|s| s.starts_with("SELECT ") && !s.contains("GET_LOCK")));
+    }
+}
+
+#[tokio::test]
+async fn interrupted_memory_field_expansion_resumes_only_the_remaining_column() {
+    let db = SchemaDb::new(&[]);
+    {
+        let mut catalog = db.catalog.lock().unwrap();
+        catalog.memory_field_lengths = [("title".into(), 255), ("scope_key".into(), 128)].into();
+        catalog.fail_memory_widen = Some("title");
+    }
+    let error = MysqlStore::bootstrap_schema(&db).await.unwrap_err();
+    assert!(format!("{error:#}").contains("failed to widen prompt_memories.title"));
+    db.statements();
+    db.catalog.lock().unwrap().fail_memory_widen = None;
+    MysqlStore::bootstrap_schema(&db).await.unwrap();
+    let ddl = db.ddl();
+    assert_eq!(ddl.len(), 1);
+    assert!(ddl[0].contains("title VARCHAR(500)"));
 }
 
 #[tokio::test]
@@ -392,6 +526,18 @@ async fn all_seven_new_tables_have_explicit_charset_and_application_managed_link
             .starts_with(&format!("CREATE TABLE IF NOT EXISTS {table} ("))
             && s.contains(TABLE_OPTIONS)));
     }
+    // The executed statements are exactly the manual setup schema, including
+    // every column and index, not a second set of mapper-owned definitions.
+    for table in crate::storage::schema::mysql_tables().unwrap() {
+        let canonical = table
+            .create_sql
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(creates
+            .iter()
+            .any(|executed| executed.as_str() == canonical));
+    }
     assert!(creates.iter().all(|s| {
         let ddl = s.to_ascii_uppercase();
         !ddl.contains("FOREIGN KEY") && !ddl.contains("REFERENCES ")
@@ -445,11 +591,12 @@ async fn incremental_columns_on_imported_tables_precede_charset_conversion() {
 
 #[tokio::test]
 async fn two_layer_mysql_ddl_and_bootstrap_never_restore_removed_columns() {
-    let db = RecordingExecutor::new(Ok(0), None);
-    PromptMemoryMapper::bootstrap(&db).await.unwrap();
-    let ddl = db.statements.lock().unwrap()[0].0.clone();
-    let documented = include_str!("../../../../../docs/schema.mysql.sql");
-    for text in [&ddl, documented] {
+    let db = SchemaDb::new(&[]);
+    db.catalog.lock().unwrap().tables.clear();
+    MysqlStore::bootstrap_schema(&db).await.unwrap();
+    let ddl = db.ddl().join("\n");
+    let documented = crate::storage::schema::MYSQL;
+    for text in [ddl.as_str(), documented] {
         for removed in [
             "environment",
             "fact_time",

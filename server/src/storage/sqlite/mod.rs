@@ -21,6 +21,7 @@ use rusqlite::{
 use tokio::sync::Mutex;
 
 use crate::domain::fallback_topic_key;
+use super::DB_OPERATION_TIMEOUT;
 
 /// A single connection also keeps a private :memory: database alive across requests.
 /// Queue asynchronously before dispatching work onto Tokio's blocking threads.
@@ -55,7 +56,7 @@ impl SqliteStore {
             let flags = OpenFlags::default() - OpenFlags::SQLITE_OPEN_URI;
             let db = Connection::open_with_flags(&path, flags)
                 .with_context(|| format!("opening SQLite database {path}"))?;
-            db.busy_timeout(BUSY_TIMEOUT)?;
+            db.busy_timeout(DB_OPERATION_TIMEOUT)?;
             enable_wal(&db, path == ":memory:")?;
             db.pragma_update(None, "synchronous", "NORMAL")?;
             let pure = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC;
@@ -101,12 +102,10 @@ impl SqliteStore {
     }
 }
 
-const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
-
 fn enable_wal(db: &Connection, in_memory: bool) -> Result<()> {
     // Two processes opening a new file can both hold a read lock before the
     // journal mode change. SQLite bypasses its busy handler on that upgrade.
-    let deadline = Instant::now() + BUSY_TIMEOUT;
+    let deadline = Instant::now() + DB_OPERATION_TIMEOUT;
     loop {
         match db.query_row("PRAGMA journal_mode = WAL", [], |r| r.get::<_, String>(0)) {
             Err(e)

@@ -186,7 +186,14 @@ async fn contract(storage: StorageConfig) -> Result<()> {
         feedback: None,
         outcome: Some("success".into()),
         duration_seconds: None,
-        metadata: json!({"tool_call_count":9,"tool_calls":[{"output":"large".repeat(10000)},{},{}]}),
+        metadata: json!({
+            "tool_call_count":9,
+            "tool_calls":[{"input":{"path":"目录/源码.rs"},"output":"large".repeat(10000)},{},{}],
+            "cwd":"/workspace/client", "model":"captured-model",
+            "request_capture_status":"captured",
+            "custom_context":{"nested":["原始值🚀",null,42]},
+            "prompt_run_digest":{"one_line_summary":"派生摘要"}
+        }),
         created_at: Utc::now(),
         memory_extracted_at: None,
     };

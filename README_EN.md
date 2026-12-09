@@ -14,7 +14,7 @@
 [简体中文](README.md) | **English**
 
 [Why Shrimp Memory](#-why-shrimp-memory) ·
-[Architecture](#-architecture-decoupled-two-layer-memory) ·
+[Architecture](#memory-architecture) ·
 [Quick Start](#-quick-start) ·
 [Web Console](#-memory-console) ·
 [MCP & Hooks](#-mcp-protocol--capture-hooks) ·
@@ -30,13 +30,15 @@ Most AI pair-programming sessions are **ephemeral**: thousands of turns of archi
 
 **Shrimp Memory** is a **local-first, self-hosted** temporal engineering memory server written in Rust:
 
-- **Turn daily coding into compounding assets**: Stop hooks silently capture your Codex / Antigravity sessions, and background workers distill them into structured **Topics → Complete Memory Cards → Source Evidence** without interrupting your flow.
+- **Turn daily coding into compounding assets**: Stop hooks silently capture your Codex / Antigravity sessions, and background workers distill them into structured **Topics → Complete Memory Cards → Original Runs** without interrupting your flow.
 - **Models are rented compute; your memory tree is the asset you keep**: Every transcript, structured tag, and complete memory lives **100% in your own single-file SQLite or self-hosted MySQL**. Whether you use Codex today, Claude or Gemini tomorrow, or a local model next month, pointing any MCP client at `/mcp` immediately inherits your engineering history.
 - **Complete cards updated in place**: Each memory keeps its ID, integrates previous prerequisites with new facts, and uses revision_no for optimistic locking. The last 20 complete snapshots live in metadata.history and stay out of default recall.
 
 ---
 
-## 🌳 Architecture: Decoupled Two-Layer Memory
+<a id="memory-architecture"></a>
+
+## 🌳 Architecture: Topic → Memory → Run
 
 ```mermaid
 flowchart LR
@@ -45,10 +47,13 @@ flowchart LR
     B --> D[Complete PromptMemory]
     C -->|Independent extraction: create / merge / update_memory| D
     D -->|Independent Topic Worker| T[High-level Topic catalog]
-    T --> R[Topic → Complete cards: recall and console]
+    T --> R[Topic → Complete cards → Original runs: recall and console]
     D --> R
+    R -->|Full detail by run ID| B
     R --> A
 ```
+
+Topic-to-Memory classification is one-to-many; Memory-to-Run evidence links are many-to-many through `prompt_memory_sources`. Unclassified memories and unbound runs remain independently retrievable. Run detail includes stored original text, metadata, and tool calls.
 
 **v1.0.0 runs two independent pipelines.** The first extracts complete `PromptMemory` cards from runs and tags: `create` adds a card, `merge` attaches evidence, and `update_memory` integrates old prerequisites and new facts under the same ID. `revision_no` guards concurrent updates; `metadata.history` keeps at most 20 complete previous snapshots, excluded from default recall. The independent [Topic Worker](prompts/prompt_memory_topic_refine.md) organizes unclassified cards into a small set of stable business domains without changing their content, `updated_at`, or `revision_no`.
 
@@ -64,7 +69,9 @@ Consolidation uses short card IDs `1..N` with exactly-once coverage validation a
 | **Memory Card** | Complete knowledge, qualifiers, revision_no and updated_at | Updates one stable ID and keeps a bounded audit trail |
 | **Source Runs** | Original prompts, responses, one-line summaries, outcomes, and tags (many-to-many) | Lets you drill from any abstract memory straight back to the raw engineering turn |
 
-> **Recall Ranking**: Candidate memories combine recent context with parameterized SQL full-history keyword hits, then rank via BM25, tag overlap, and lightweight semantic similarity. Cards rank by semantic relevance and `updated_at`.
+> **Recall Ranking**: Candidates combine recent context and parameterized historical keyword hits; run candidates also include sources of matched memories and are deduplicated before ranking. Queries split Chinese conjunctions and question boundaries while preserving code identifiers. Titles/requests directly addressing the question and passages covering multiple clues outrank isolated mentions or a single generic word. Topics remain auxiliary except for exact whole-topic navigation. BM25 and local word vectors use rank fusion without extra LLM requests. Near-equal scores use activity time and weak tails are filtered. Run candidates load bounded requests/summaries; originals are fetched for leading results. `run_candidate_coverage` reports bounded coverage and lookup failures.
+
+Database deadlines share `DB_OPERATION_TIMEOUT=120s`: worker database operations, project scans/job claims, MySQL pool acquisition and health checks, SQLite lock waits, and recall source/original lookups. Original-context enrichment also has a 120-second overall budget and reports incomplete coverage on timeout. Historical run search retains full-history request/summary matching and reuses computed scores; scoped queries skip cross-project window sorting while global queries retain project balancing. No new database tables or configuration settings are required.
 
 ---
 
@@ -121,7 +128,7 @@ docker compose up -d
   ```
   Then point each machine's MCP client to `http://127.0.0.1:7879/mcp`.
 
-`prompt_memories` has 15 columns: the original card fields plus `topic_id` and `revision_no`. Existing databases with the three retired columns remain compatible; startup never drops their columns or tables. See the [explicit migration guide](docs/memory-schema-migration.md).
+`prompt_memories` has 15 columns: the original card fields plus `topic_id` and `revision_no`. Memory titles support 500 characters and `scope_key` supports 200; SQLite and MySQL share write validation. Existing databases may retain retired columns or tables. Startup does not remove them, rewrite historical snapshots, or reset extraction progress.
 
 ### Option 3: External MySQL (Standalone Docker Deployment)
 
@@ -136,10 +143,12 @@ sh start.sh
 
 When upgrading an existing deployment, stop its previous service/container to release the port before starting the renamed `shrimp-memory` service. Preserve the existing environment configuration and database.
 
-- On an empty database, the server auto-creates all 7 tables in `utf8mb4_unicode_ci` (no physical foreign keys — links are application-managed with lookup and unique indexes). To initialize database and tables manually, run [docs/schema.mysql.sql](docs/schema.mysql.sql):
+- [docs/schema.mysql.sql](docs/schema.mysql.sql) is the sole MySQL table definition, embedded in the binary and shared by startup and manual setup. Initialization follows `MemoryService::bootstrap` → storage backend: create seven tables in an empty database; on existing databases, add supported legacy columns and missing indexes, widen undersized memory title/scope columns, remove legacy foreign keys, and align `utf8mb4_unicode_ci`. Changes acquire a migration lock on a dedicated connection and recheck the catalog. An aligned database only receives read checks. SQLite retains its dialect-specific [schema.sql](server/src/storage/sqlite/schema.sql).
+- For manual setup, select the database explicitly and run the same script (it does not create or switch databases):
   ```bash
   mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
+- `CREATE TABLE IF NOT EXISTS` does not upgrade existing tables; startup handles supported compatibility upgrades. Keep a backup before upgrading and grant the MySQL account the DDL permissions needed for any structural repair. Interrupted DDL resumes on restart, wider fields are not narrowed, and record IDs, bodies, revision history, and job progress are preserved.
 - Binds `127.0.0.1:7879` by default; set `SERVER_BIND_HOST=0.0.0.0` in `server.env` if external binding is required.
 
 ---
@@ -220,7 +229,7 @@ Implements Streamable HTTP MCP (`initialize` / `ping` / `resources/list` / `reso
 | `memory_get_topic_knowledge` | Browse topics and complete memory cards, or drill down by `topic_id` / `topic_key` (**`project` optional**) |
 | `memory_summarize_project_activity` | Compress recent project activity by theme clusters and run types |
 | `memory_get_ingest_health` | Audit capture quality, summary/tag coverage, and memory linkage rates |
-| `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | Paginate and inspect raw runs with millisecond-precision durations |
+| `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | Paginate runs; fetch full stored request/response, metadata, tool calls, and durations by exact run ID |
 | `memory_tag_prompt_run` / `memory_list_prompt_run_tags` | Manually curate, override, or query structured tags |
 | `memory_curate_prompt_memory` / `memory_merge_topics` | Curate memory lifecycle or merge topics (guarded by `ADMIN_TOKEN`) |
 
@@ -290,7 +299,7 @@ shrimp-memory/
 ├── bin/                    # Capture hook CLI (Codex / Antigravity Stop Hooks)
 ├── prompts/                # MCP memory protocol and digest / extraction / dedup / topic refinement prompts
 ├── docs/
-│   └── schema.mysql.sql    # Seven-table DDL for an explicitly selected MySQL 8.x database
+│   └── schema.mysql.sql    # Canonical seven-table MySQL DDL shared by startup and manual setup
 ├── deploy/server/          # Standalone external-MySQL Docker deployment & Dockerfile
 ├── compose.yaml            # Root quickstart Docker Compose (MySQL 8.4 + Server)
 └── LICENSE                 # MIT License

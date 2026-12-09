@@ -1,30 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化 prompt_run digest/tag 兜底任务表。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS prompt_run_digest_jobs (
-            id VARCHAR(36) PRIMARY KEY COMMENT 'job 主键，按 prompt_run_id 确定性生成',
-            prompt_run_id VARCHAR(36) NOT NULL COMMENT '需要生成 digest/tag 的 prompt_run',
-            project VARCHAR(128) NULL COMMENT '所属项目快照',
-            prompt_memory_id VARCHAR(36) NULL COMMENT '归属提示记忆快照',
-            status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '任务状态：pending/running/succeeded/failed/dead',
-            attempt_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'job 级尝试次数',
-            max_attempts INT UNSIGNED NOT NULL DEFAULT 6 COMMENT 'job 级最大尝试次数',
-            next_retry_at DATETIME(6) NOT NULL COMMENT '下次允许兜底 worker 认领的时间',
-            locked_at DATETIME(6) NULL COMMENT '当前租约开始时间',
-            locked_by VARCHAR(128) NULL COMMENT '当前处理该任务的 worker 标识',
-            last_error TEXT NULL COMMENT '最近一次失败原因',
-            generated_by VARCHAR(64) NOT NULL DEFAULT 'digest_backfill' COMMENT '触发来源，例如 save_prompt_run 或 digest_backfill',
-            metadata JSON NOT NULL COMMENT '扩展元数据',
-            created_at DATETIME(6) NOT NULL COMMENT '业务创建时间',
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-            KEY idx_prompt_run_digest_jobs_status_retry (status, next_retry_at, created_at),
-            KEY idx_prompt_run_digest_jobs_prompt_run (prompt_run_id),
-            KEY idx_prompt_run_digest_jobs_project_status (project, status, next_retry_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='prompt_run digest/tag 生成兜底任务表'
-    </update>
-
     <!-- 幂等登记一个 digest job；只有 succeeded 但无 active tag 的异常状态会被兜底扫描拉回 pending。 -->
     <insert id="upsert">
         INSERT INTO prompt_run_digest_jobs (

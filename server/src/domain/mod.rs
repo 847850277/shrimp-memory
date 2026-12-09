@@ -16,9 +16,10 @@ pub(crate) use memory_topic::{
     UNCLASSIFIED_TOPIC_KEY,
 };
 pub(crate) use prompt_memory::{
-    prompt_memory_revision_size_limits, validate_prompt_memory_size, PromptMemory,
-    PromptMemorySizeError, PROMPT_MEMORY_MAX_CHARS, PROMPT_MEMORY_SOFT_MAX_CHARS,
-    PROMPT_MEMORY_TARGET_MAX_CHARS, PROMPT_MEMORY_TARGET_MIN_CHARS,
+    prompt_memory_revision_size_limits, validate_prompt_memory_field_lengths,
+    validate_prompt_memory_size, PromptMemory, PromptMemorySizeError, PROMPT_MEMORY_MAX_CHARS,
+    PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS, PROMPT_MEMORY_SOFT_MAX_CHARS,
+    PROMPT_MEMORY_TARGET_MAX_CHARS, PROMPT_MEMORY_TARGET_MIN_CHARS, PROMPT_MEMORY_TITLE_MAX_CHARS,
 };
 pub(crate) use prompt_memory_candidate::PromptMemoryCandidate;
 pub(crate) use prompt_memory_extract_job::PromptMemoryExtractJob;

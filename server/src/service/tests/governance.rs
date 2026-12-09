@@ -359,14 +359,53 @@ impl TimelineReadStore for RecordingTimelineStore {
                         .collect(),
                 )
             }
-            TimelineReadQuery::PromptRuns(q) | TimelineReadQuery::RecallRuns(q) => {
+            query @ (TimelineReadQuery::PromptRuns(_)
+            | TimelineReadQuery::RecallRuns(_)
+            | TimelineReadQuery::RecallRunContext(_)
+            | TimelineReadQuery::RecallRunSearch(_)) => {
+                let (q, context, search) = match query {
+                    TimelineReadQuery::PromptRuns(q) | TimelineReadQuery::RecallRuns(q) => {
+                        (q, None, None)
+                    }
+                    TimelineReadQuery::RecallRunContext(c) => (c.runs.clone(), Some(c), None),
+                    TimelineReadQuery::RecallRunSearch(c) => (c.runs, None, Some(c.search_terms)),
+                    _ => unreachable!(),
+                };
                 let mut runs: Vec<_> = s
                     .saved_prompt_runs
                     .iter()
                     .filter(|r| {
-                        q.project
-                            .as_ref()
-                            .is_none_or(|p| Some(p) == r.project.as_ref())
+                        let context_matches = context.as_ref().is_none_or(|c| {
+                            c.after_created_at.as_ref().is_none_or(|at| {
+                                crate::storage::model::format_mysql_datetime(r.created_at) > *at
+                            }) && (c.search_terms.is_empty()
+                                || c.search_terms.iter().any(|term| {
+                                    format!(
+                                        "{}\n{}\n{}",
+                                        r.request_text,
+                                        r.response_text.as_deref().unwrap_or(""),
+                                        r.response_summary.as_deref().unwrap_or("")
+                                    )
+                                    .to_lowercase()
+                                    .contains(&term.to_lowercase())
+                                }))
+                        });
+                        context_matches
+                            && search.as_ref().is_none_or(|terms| {
+                                terms.is_empty()
+                                    || terms.iter().any(|term| {
+                                        format!(
+                                            "{}\n{}",
+                                            r.request_text,
+                                            r.response_summary.as_deref().unwrap_or("")
+                                        )
+                                        .to_lowercase()
+                                        .contains(&term.to_lowercase())
+                                    })
+                            })
+                            && q.project
+                                .as_ref()
+                                .is_none_or(|p| Some(p) == r.project.as_ref())
                             && q.id.as_ref().is_none_or(|id| *id == r.id.to_string())
                             && (q.ids.is_empty() || q.ids.contains(&r.id.to_string()))
                             && q.session_id
@@ -398,8 +437,52 @@ impl TimelineReadStore for RecordingTimelineStore {
                 if q.order != "oldest" {
                     runs.reverse();
                 }
+                if let Some(terms) = search.as_ref().filter(|terms| !terms.is_empty()) {
+                    let score = |r: &PromptRun| {
+                        let text = format!(
+                            "{}\n{}",
+                            r.request_text,
+                            r.response_summary.as_deref().unwrap_or("")
+                        )
+                        .to_lowercase();
+                        terms
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, term)| text.contains(&term.to_lowercase()))
+                            .map(|(i, _)| if i == 0 { 32 } else { 1 })
+                            .sum::<usize>()
+                    };
+                    runs.sort_by_key(|r| std::cmp::Reverse((score(r), r.created_at, r.id)));
+                    let mut counts = HashMap::new();
+                    let mut ranks = HashMap::new();
+                    for r in &runs {
+                        let count = counts.entry(r.project.as_deref()).or_insert(0);
+                        *count += 1;
+                        ranks.insert(r.id, *count);
+                    }
+                    runs.sort_by_key(|r| {
+                        (
+                            ranks[&r.id],
+                            std::cmp::Reverse((score(r), r.created_at, r.id)),
+                        )
+                    });
+                }
                 TimelineReadResult::PromptRuns(
-                    runs.into_iter().take(q.limit as usize).cloned().collect(),
+                    runs.into_iter()
+                        .take(q.limit as usize)
+                        .cloned()
+                        .map(|mut r| {
+                            if search.is_some() {
+                                r.request_text = r.request_text.chars().take(16000).collect();
+                                r.response_summary =
+                                    r.response_summary.map(|s| s.chars().take(4000).collect());
+                                r.response_text = None;
+                                r.feedback = None;
+                                r.metadata = json!({});
+                            }
+                            r
+                        })
+                        .collect(),
                 )
             }
             TimelineReadQuery::PromptMemorySources(q) => {

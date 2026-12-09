@@ -117,7 +117,7 @@ async fn terminal_pool_scan_is_project_scoped_and_only_returns_fingerprints() {
 }
 
 #[tokio::test]
-async fn claimed_pool_body_query_binds_only_ids_and_preserves_full_payload() {
+async fn full_run_query_binds_only_ids_and_preserves_full_payload() {
     let mut run = prompt_run();
     run.created_at = "2025-02-10T23:59:59.987654Z".parse().unwrap();
     run.request_text = "request 原文".repeat(1024);
@@ -150,4 +150,37 @@ async fn claimed_pool_body_query_binds_only_ids_and_preserves_full_payload() {
             Value::from(2_u64)
         ]
     );
+}
+
+#[tokio::test]
+async fn extraction_query_projects_only_summary_metadata_and_keeps_original_text_and_id_order() {
+    let db = RecordingExecutor::new(Ok(0), None);
+    let ids = [Uuid::from_u128(20), Uuid::from_u128(9)];
+    let query = PromptRunReadQuery::by_ids_oldest(&ids);
+    PromptRunMapper::query(&db, &query).await.unwrap();
+    PromptRunMapper::extraction_query(&db, &query)
+        .await
+        .unwrap();
+    let mut statements = db.statements.lock().unwrap();
+    let (extraction, args) = statements.pop().unwrap();
+    let (full, full_args) = statements.pop().unwrap();
+    let extraction = compact(&extraction);
+    assert_eq!(args, full_args);
+    assert_eq!(
+        extraction.split_once(" FROM prompt_runs").unwrap().1,
+        compact(&full).split_once(" FROM prompt_runs").unwrap().1
+    );
+    assert!(
+        extraction.contains("request_text, response_text, response_summary, feedback, outcome,")
+    );
+    assert!(extraction.contains("CAST(JSON_OBJECT("));
+    for path in ["$.one_line_summary", "$.prompt_run_digest.one_line_summary"] {
+        assert!(extraction.contains(&format!(
+            "JSON_TYPE(JSON_EXTRACT(metadata, '{path}')) = 'STRING'"
+        )));
+        assert!(extraction.contains(&format!("JSON_UNQUOTE(JSON_EXTRACT(metadata, '{path}'))")));
+    }
+    assert!(!extraction.contains("CAST(metadata AS CHAR)"));
+    assert!(!extraction.contains("tool_calls"));
+    assert!(!extraction.contains("CASE WHEN response_summary IS NULL"));
 }

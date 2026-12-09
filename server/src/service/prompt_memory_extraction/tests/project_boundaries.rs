@@ -1,100 +1,8 @@
 use super::*;
 
-#[tokio::test]
-async fn oversized_selection_is_corrected_with_feedback_and_a_regenerated_body() -> Result<()> {
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let address = listener.local_addr()?;
-    let server = tokio::spawn(async move {
-        let mut requests = Vec::new();
-        for count in [9, 3] {
-            let (mut socket, _) =
-                tokio::time::timeout(Duration::from_secs(60), listener.accept()).await??;
-            let mut bytes = Vec::new();
-            loop {
-                let mut chunk = [0u8; 4096];
-                let n = tokio::time::timeout(Duration::from_secs(60), socket.read(&mut chunk))
-                    .await??;
-                ensure!(n > 0, "incomplete HTTP request");
-                bytes.extend_from_slice(&chunk[..n]);
-                if let Some(split) = bytes.windows(4).position(|w| w == b"\r\n\r\n") {
-                    let headers = std::str::from_utf8(&bytes[..split])?;
-                    let length = headers
-                        .lines()
-                        .filter_map(|line| line.split_once(':'))
-                        .find(|(key, _)| key.eq_ignore_ascii_case("content-length"))
-                        .context("request length")?
-                        .1
-                        .trim()
-                        .parse::<usize>()?;
-                    if bytes.len() >= split + 4 + length {
-                        requests.push(serde_json::from_slice::<serde_json::Value>(
-                            &bytes[split + 4..split + 4 + length],
-                        )?);
-                        break;
-                    }
-                }
-            }
-            let selection = json!({"selected_card_ids":(1..=count).collect::<Vec<_>>(),"title":"选卡纠偏","prompt":if count==9 {"错误的大簇正文不可沿用"} else {"重新生成的三张卡片完整正文"}});
-            let response =
-                json!({"choices":[{"message":{"content":selection.to_string()}}]}).to_string();
-            socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).as_bytes()).await?;
-        }
-        Ok::<_, anyhow::Error>(requests)
-    });
-    let config = LlmDigestConfig {
-        provider: LlmProvider::OpenAi,
-        api_key: String::new(),
-        base_url: format!("http://{address}/v1"),
-        model: "selection-retry-test".into(),
-        max_tokens: 8192,
-        temperature: 0.1,
-        timeout_seconds: 5,
-        log_mode: PromptRunLogMode::Compact,
-        request_limits: Default::default(),
-    };
-    let job = PromptMemoryExtractJobConfig {
-        max_attempts: 2,
-        ..Default::default()
-    };
-    let (runs, tags) = tagged_pool(16);
-    let Some(PromptMemoryPoolExtraction::Create(candidate)) = extract_pool_with_llm_using_prompt(
-        &config,
-        &job,
-        &runs,
-        &tags,
-        &[],
-        include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../prompts/prompt_memory_extract.md"
-        ))
-        .into(),
-    )
-    .await?
-    else {
-        panic!("corrected candidate")
-    };
-    assert_eq!(
-        candidate.source_prompt_run_ids,
-        runs[..3].iter().map(|r| r.id).collect::<Vec<_>>()
-    );
-    assert_eq!(candidate.source_prompt_run_tag_ids.len(), 3);
-    assert_eq!(candidate.prompt, "重新生成的三张卡片完整正文");
-    let requests = server.await??;
-    assert_eq!(requests[0]["messages"].as_array().unwrap().len(), 2);
-    let feedback: serde_json::Value =
-        serde_json::from_str(requests[1]["messages"][2]["content"].as_str().unwrap())?;
-    assert_eq!(feedback["max_selected_cards"], 8);
-    assert!(feedback["selection_feedback"]
-        .as_str()
-        .unwrap()
-        .contains("重新生成"));
-    Ok(())
-}
-
 fn candidate(_scope: Option<&str>) -> PromptMemoryCandidate {
     let (runs, tags) = tagged_pool(3);
-    let PromptMemoryPoolExtraction::Create(candidate) = extract_test_selection(
+    let PromptMemoryPoolExtraction::Create(mut candidate) = extract_test_selection(
         &runs,
         &tags,
         json!({"selected_card_ids":[1,2,3],"title":"新的结论","prompt":"保留旧前提并补充实现细节"}),
@@ -102,6 +10,9 @@ fn candidate(_scope: Option<&str>) -> PromptMemoryCandidate {
     .unwrap() else {
         panic!("candidate expected")
     };
+    // Domain boundary/size fixture; the HTTP tests exercise production evidence guards.
+    candidate.metadata["source"] = json!("domain_fixture");
+    candidate.metadata.as_object_mut().unwrap().remove("selection");
     candidate
 }
 
@@ -249,19 +160,20 @@ fn replacing_obsolete_steps_may_shorten_a_card_without_erasing_valid_facts() {
     change.project = target.project.clone();
     change.prompt = format!(
         "{}由旧关键词方案演进为 LLM 主分类。并发为 4，RPM=14；临时错误重试后回到规则兜底。",
-        retained.repeat(2)
+        retained
     );
     let ratio = change.prompt.chars().count() * 100 / old_body.chars().count();
     assert!(
-        (50..70).contains(&ratio),
-        "exercise a legitimate replacement rejected by the old 70% guard"
+        ratio < 50,
+        "preserve every condition while removing repeated and obsolete prose"
     );
     let next = target.next_revision(Some(&change)).unwrap();
     assert!(next.prompt.contains(retained));
     assert!(next.prompt.contains("RPM=14"));
     assert_eq!(next.metadata["history"][0]["prompt"], old_body);
     assert_eq!(next.revision_no, target.revision_no + 1);
-    for incomplete in ["", " ", "仅一行增量摘要"] {
+    // The model preserves facts during formal fusion; length is not a semantic proof.
+    for incomplete in ["", " "] {
         change.prompt = incomplete.into();
         assert!(target.next_revision(Some(&change)).is_err());
     }
@@ -301,7 +213,7 @@ async fn governance_transport_failure_keeps_sources_retryable_in_incremental_mod
         max_attempts: 1,
         ..Default::default()
     };
-    let result = dedupe_candidate_with_llm(&config, &client, &url, change, &[target], &job).await;
+    let result = dedupe_candidate_with_llm(&config, &client, &url, change, &[], &[target], &job, None).await;
     assert!(
         result.is_err(),
         "a failed governance call must not create a new card or consume source runs"
@@ -319,7 +231,7 @@ fn stage_one_minimal_v1_fields_are_sufficient_and_have_no_qualifier_dependencies
     for field in ["environment", "fact_time", "verification_status", "topic_id"] {
         assert!(value.get(field).is_none());
     }
-    let input: serde_json::Value = serde_json::from_str(&build_pool_user_prompt(&runs, &tags, 3, 8)).unwrap();
+    let input: serde_json::Value = serde_json::from_str(&build_pool_user_prompt(&runs, &tags, 3).unwrap()).unwrap();
     assert!(input["digest_cards"].as_array().unwrap().iter().all(|c| c.as_object().unwrap().len() == 3));
     let prompt = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../prompts/prompt_memory_extract.md"));
     for field in ["freeze_clusters", "environment", "fact_time", "verification_status", "topic_key"] {

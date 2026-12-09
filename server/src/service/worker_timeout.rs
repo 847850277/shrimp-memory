@@ -3,9 +3,9 @@ use std::{future::Future, time::Duration};
 use anyhow::{Context, Result};
 use tracing::error;
 
-pub(super) const DB_OPERATION_TIMEOUT: Duration = Duration::from_secs(30);
-pub(super) const PROJECT_SCAN_TIMEOUT: Duration = Duration::from_secs(60);
-pub(super) const EXTRACT_CLAIM_TIMEOUT: Duration = Duration::from_secs(180);
+pub(super) use crate::storage::DB_OPERATION_TIMEOUT;
+pub(super) const PROJECT_SCAN_TIMEOUT: Duration = DB_OPERATION_TIMEOUT;
+pub(super) const EXTRACT_CLAIM_TIMEOUT: Duration = DB_OPERATION_TIMEOUT;
 
 // Allow multi-step LLM reasoning and retries, including time in the shared gate.
 pub(super) fn llm_job_timeout(llm_timeout: Duration) -> Duration {

@@ -1,30 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化 prompt_run 分类标签表。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS prompt_run_tags (
-            id VARCHAR(36) PRIMARY KEY COMMENT '标签记录主键',
-            prompt_run_id VARCHAR(36) NOT NULL COMMENT '被标记的提示词执行记录主键',
-            prompt_memory_id VARCHAR(36) NULL COMMENT '分类时归属的提示记忆主键快照',
-            project VARCHAR(128) NULL COMMENT '所属项目快照',
-            tag_type VARCHAR(64) NOT NULL COMMENT '标签类型，例如 intent、area、topic、stage、decision_state、importance',
-            tag_value VARCHAR(128) NOT NULL COMMENT '归一化标签值，例如 debugging、mcp、tagging_strategy、implementation、direction_chosen',
-            label VARCHAR(255) NULL COMMENT '面向展示的人类可读标签名',
-            source VARCHAR(32) NOT NULL COMMENT '标签来源，例如 rule、llm、human、system',
-            confidence DECIMAL(5,4) NULL COMMENT '标签置信度',
-            evidence TEXT NULL COMMENT '生成标签的依据摘要',
-            status VARCHAR(32) NOT NULL DEFAULT 'active' COMMENT '标签状态，例如 active、rejected、superseded',
-            metadata JSON NOT NULL COMMENT '扩展元数据，自动标签会记录 digest 版本、生成策略和一句话摘要',
-            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-            KEY idx_prompt_run_tags_run_type (prompt_run_id, tag_type),
-            KEY idx_prompt_run_tags_project_type_value (project, tag_type, tag_value, created_at),
-            KEY idx_prompt_run_tags_memory_type_value (prompt_memory_id, tag_type, tag_value, created_at),
-            KEY idx_prompt_run_tags_type_value_created_at (tag_type, tag_value, created_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词执行记录分类标签表'
-    </update>
-
     <!-- 按确定性主键幂等写入标签，重复分类时更新标签快照和状态。 -->
     <insert id="upsert">
         INSERT INTO prompt_run_tags (

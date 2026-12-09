@@ -14,7 +14,7 @@ use crate::{
     },
     mcp::protocol::{CallToolResult, ToolDefinition},
     storage::{
-        query::{RecallMemoryQuery, RecallRunQuery, RecallTopicMemoryQuery},
+        query::{RecallMemoryQuery, RecallRunQuery, RecallRunSearchQuery, RecallTopicMemoryQuery},
         MemoryTopicReadQuery, PromptMemoryReadQuery, PromptMemorySourceReadQuery,
         PromptRunReadQuery, PromptRunTagReadQuery, TimelineReadStoreExt, PROMPT_RUN_ORDER_LATEST,
     },
@@ -28,6 +28,12 @@ use super::{
     },
     McpTool,
 };
+
+mod candidates;
+mod context;
+#[cfg(test)]
+mod ranking_tests;
+mod relevance;
 
 /// 列出某个项目下最近的 prompt run。
 pub(crate) struct ListProjectPromptRunsTool;
@@ -251,6 +257,7 @@ struct HybridSearchScores {
     rrf_score: f32,
     bm25_rank: Option<usize>,
     vector_rank: Option<usize>,
+    matched_terms: Vec<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -281,6 +288,8 @@ struct SimilarWorkResponse {
     pub matched_topics: Vec<TopicKnowledgeGroup>,
     pub similar_prompt_memories: Vec<SimilarPromptMemoryMatch>,
     pub similar_runs: Vec<SimilarWorkMatch>,
+    pub recall_context: context::RecallContext,
+    pub run_candidate_coverage: candidates::Coverage,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -686,14 +695,14 @@ impl McpTool for FindSimilarWorkTool {
         tool_definition(
             "memory_find_similar_work",
             "Find Similar Work",
-            "Find the most similar active prompt_memories and historical prompt runs within one project or across all projects.",
+            "Find historical background memories together with original source runs and possible follow-ups. Memories explain background; check related request/response originals before stating the current status. Newer or same-session records alone do not prove a state change.",
             object_schema(
                 json!({
                     "project": { "type": ["string", "null"], "description": "传入项目名时仅检索该项目，省略时跨全部项目检索长期记忆与历史记录。" },
                     "query": { "type": "string" },
                     "prompt_memory_id": { "type": "string", "format": "uuid" },
                     "session_id": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "近期记忆和 run 各自的候选条数，默认 20。关键词检索另取历史记忆，默认最多 100 条，随 limit 最多增至 200 条；跨项目按各项目匹配强度交替选取，避免近期活跃项目占满候选。" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 200, "description": "近期记忆和 run 各自的候选条数，默认 20。另取历史记忆关键词候选 100～200 条、历史 run 请求/摘要关键词候选 40～100 条，并补前 3 张命中记忆各 6～20 条来源 run；去重后统一排序，跨项目关键词候选交替选取。" },
                     "result_limit": { "type": "integer", "minimum": 1, "maximum": 10 }
                 }),
                 &["query"],
@@ -708,7 +717,9 @@ impl McpTool for FindSimilarWorkTool {
                     "recall_explanation": { "type": "object" },
                     "matched_topics": { "type": "array" },
                     "similar_prompt_memories": { "type": "array" },
-                    "similar_runs": { "type": "array" }
+                    "similar_runs": { "type": "array" },
+                    "run_candidate_coverage": { "type": "object", "description": "近期、历史关键词和记忆来源候选的数量与失败警告；complete_history=false，候选窗口有界。" },
+                    "recall_context": { "type": "object", "description": "历史背景与原始证据：backgrounds 关联来源和可能的后续记录，runs 提供 request/response 原文及截断标记。按 guidance 核对同一对象、环境和明确结果后回答；不代表全量历史或自动确认的最新状态。" }
                 }),
                 &[
                     "ok",
@@ -720,6 +731,7 @@ impl McpTool for FindSimilarWorkTool {
                     "matched_topics",
                     "similar_prompt_memories",
                     "similar_runs",
+                    "recall_context",
                 ],
             ),
             read_only_annotations(),
@@ -733,23 +745,26 @@ impl McpTool for FindSimilarWorkTool {
         let limit = normalize_limit(request.limit);
         let query_terms = search_terms(&request.query);
 
-        let (mut prompt_runs, prompt_memories) = tokio::try_join!(
-            state
-                .timeline_reader
-                .as_ref()
-                .fetch(RecallRunQuery(PromptRunReadQuery {
-                    ids: Vec::new(),
-                    id: None,
-                    prompt_memory_id: request.prompt_memory_id.map(|value| value.to_string()),
-                    session_id: request.session_id,
-                    project: project.clone(),
-                    source: None,
-                    outcome: None,
-                    before_created_at: None,
-                    before_id: None,
-                    order: PROMPT_RUN_ORDER_LATEST.to_string(),
-                    limit,
-                })),
+        let run_scope = PromptRunReadQuery {
+            id: None,
+            prompt_memory_id: request.prompt_memory_id.map(|id| id.to_string()),
+            project: project.clone(),
+            session_id: request.session_id.clone(),
+            limit,
+            ..PromptRunReadQuery::by_id("")
+        };
+        let mut history_scope = run_scope.clone();
+        history_scope.limit = limit.clamp(40, 100);
+        let (recent_runs, historical_runs, prompt_memories) = tokio::join!(
+            state.timeline_reader.fetch(RecallRunSearchQuery {
+                runs: run_scope.clone(),
+                search_terms: Vec::new()
+            }),
+            candidates::fetch(
+                &state,
+                history_scope,
+                memory_recall_terms(&request.query, &query_terms)
+            ),
             state.timeline_reader.fetch(RecallMemoryQuery {
                 // A global ID lookup can reach a memory outside the recent window.
                 // Scoped searches keep their existing project corpus for hybrid scoring.
@@ -766,13 +781,10 @@ impl McpTool for FindSimilarWorkTool {
                 limit,
                 context_order: false,
             }),
-        )?;
-        prompt_runs.sort_by(|left, right| right.created_at.cmp(&left.created_at));
-        let (prompt_run_tags, (topics_by_id, source_runs_by_memory)) = tokio::try_join!(
-            fetch_recall_run_tags(&state, project.as_deref(), &prompt_runs),
-            recall_memory_links(&state, project.as_deref(), &prompt_memories),
-        )?;
-        let tags_by_prompt_run = group_tags_by_prompt_run(&prompt_runs, &prompt_run_tags);
+        );
+        let prompt_memories = prompt_memories?;
+        let (topics_by_id, source_runs_by_memory) =
+            recall_memory_links(&state, project.as_deref(), &prompt_memories).await?;
 
         // 查询先拆成关键词和短语；结构化标签直接来自 prompt_run_tags。
         let query_phrases = search_phrases(&request.query, &query_terms);
@@ -869,6 +881,18 @@ impl McpTool for FindSimilarWorkTool {
             })
         });
 
+        let (prompt_runs, run_candidate_coverage) = candidates::merge(
+            &state,
+            &run_scope,
+            recent_runs?,
+            historical_runs,
+            &similar_prompt_memories,
+        )
+        .await;
+        let prompt_run_tags =
+            fetch_recall_run_tags(&state, project.as_deref(), &prompt_runs).await?;
+        let tags_by_prompt_run = group_tags_by_prompt_run(&prompt_runs, &prompt_run_tags);
+
         let prompt_run_docs = prompt_runs
             .iter()
             .map(|prompt_run| {
@@ -902,7 +926,6 @@ impl McpTool for FindSimilarWorkTool {
                         .get(&prompt_run.id.to_string())
                         .cloned()
                         .unwrap_or_default(),
-                    project.is_some(),
                 )
             })
             .collect::<Vec<_>>();
@@ -913,7 +936,19 @@ impl McpTool for FindSimilarWorkTool {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| right.prompt_run.created_at.cmp(&left.prompt_run.created_at))
         });
+        if let Some(best) = similar_runs.first().map(|r| r.similarity_score) {
+            similar_runs.retain(|r| r.similarity_score >= 6.0_f32.max(best * 0.20));
+        }
         similar_runs.truncate(result_limit);
+
+        let recall_context = context::load(
+            &state,
+            &similar_prompt_memories,
+            &similar_runs,
+            &request.query,
+            request.session_id.as_deref(),
+        )
+        .await;
 
         success_result(
             format!(
@@ -931,6 +966,8 @@ impl McpTool for FindSimilarWorkTool {
                 matched_topics,
                 similar_prompt_memories,
                 similar_runs,
+                recall_context,
+                run_candidate_coverage,
             },
         )
     }
@@ -1168,18 +1205,44 @@ impl McpTool for GetPromptRunDetailTool {
         tool_definition(
             "memory_get_prompt_run_detail",
             "Get Prompt Run Detail",
-            "Get the full detail for one prompt run, including optional prompt memory, tags, and recorded tool calls.",
+            "Fetch one prompt run by its exact ID, with full stored request/response, feedback, and unabridged metadata at prompt_run_detail.prompt_run.metadata. Use this to inspect capture context, cwd/model, custom metadata, or recorded tool inputs/outputs after recall. Includes tags and optional linked memories. Returns what was stored; missing or capture-truncated data cannot be reconstructed.",
             object_schema(
                 json!({
-                    "prompt_run_id": { "type": "string", "format": "uuid" },
-                    "include_prompt_memory": { "type": "boolean" }
+                    "prompt_run_id": { "type": "string", "format": "uuid", "description": "Exact run ID from recall, source_run_ids, or the project timeline." },
+                    "include_prompt_memory": { "type": "boolean", "default": true, "description": "Include associated memory cards. Setting false still returns the full run, metadata, tags, and recorded tool calls." }
                 }),
                 &["prompt_run_id"],
             ),
             object_schema(
                 json!({
                     "ok": { "type": "boolean" },
-                    "prompt_run_detail": { "type": "object" }
+                    "prompt_run_detail": {
+                        "type": "object",
+                        "properties": {
+                            "prompt_run": {
+                                "type": "object",
+                                "description": "Full stored run. This detail lookup does not apply recall text budgets or metadata projection.",
+                                "properties": {
+                                    "id": { "type": "string", "format": "uuid" },
+                                    "request_text": { "type": "string", "description": "Full stored request; a missing-capture placeholder may be present." },
+                                    "response_text": { "type": ["string", "null"], "description": "Full stored response, or null if not captured." },
+                                    "response_summary": { "type": ["string", "null"] },
+                                    "feedback": { "type": ["string", "null"] },
+                                    "metadata": { "description": "Complete stored JSON, including any custom fields, capture context, tool_calls and derived digest. Field availability depends on capture. Digest/tag summaries do not override original evidence." }
+                                },
+                                "required": ["id", "request_text", "response_text", "response_summary", "feedback", "metadata"],
+                                "additionalProperties": true
+                            },
+                            "prompt_memory": { "type": ["object", "null"] },
+                            "linked_prompt_memories": { "type": "array", "items": { "type": "object" } },
+                            "prompt_run_tags": { "type": "array", "items": { "type": "object" } },
+                            "tool_calls": { "type": "array", "items": {}, "description": "Convenience view of the saved metadata.tool_calls array; only captured entries are available." },
+                            "tool_call_count": { "type": "integer", "description": "Maximum of the recorded total and the saved array length; may exceed tool_call_saved_count." },
+                            "tool_call_saved_count": { "type": "integer", "description": "Number of tool call entries actually saved and returned." }
+                        },
+                        "required": ["prompt_run", "prompt_memory", "linked_prompt_memories", "prompt_run_tags", "tool_calls", "tool_call_count", "tool_call_saved_count"],
+                        "additionalProperties": false
+                    }
                 }),
                 &["ok", "prompt_run_detail"],
             ),
@@ -1319,16 +1382,12 @@ async fn fetch_recall_run_tags(
     if prompt_runs.is_empty() {
         return Ok(Vec::new());
     }
-    let limit = ((prompt_runs.len() as u64).saturating_mul(5)).clamp(50, 200);
+    let limit = ((prompt_runs.len() as u64).saturating_mul(8)).clamp(50, 2_000);
     Ok(state
         .timeline_reader
         .as_ref()
         .fetch(PromptRunTagReadQuery {
-            prompt_run_ids: if project.is_none() {
-                prompt_runs.iter().map(|run| run.id.to_string()).collect()
-            } else {
-                Vec::new()
-            },
+            prompt_run_ids: prompt_runs.iter().map(|run| run.id.to_string()).collect(),
             id: None,
             prompt_run_id: None,
             prompt_memory_id: None,
@@ -2034,6 +2093,11 @@ fn hybrid_search_scores(
                 HybridSearchScores {
                     bm25_score: bm25_scores[index],
                     vector_score: vector_scores[index],
+                    matched_terms: bm25_query_tokens
+                        .iter()
+                        .filter(|term| document_tokens[index].contains(term))
+                        .cloned()
+                        .collect(),
                     ..Default::default()
                 },
             )
@@ -2070,10 +2134,21 @@ fn apply_rrf_ranking(
     ranking: &[usize],
     is_bm25: bool,
 ) {
+    let mut previous_score = None;
+    let mut rank = 0;
     for (rank_index, document_index) in ranking.iter().enumerate() {
-        let rank = rank_index + 1;
         let id = &documents[*document_index].0;
         if let Some(score) = scores.get_mut(id) {
+            let raw_score = if is_bm25 {
+                score.bm25_score
+            } else {
+                score.vector_score
+            };
+            // Equal relevance must not inherit the candidate query's ordering.
+            if previous_score != Some(raw_score) {
+                rank = rank_index + 1;
+                previous_score = Some(raw_score);
+            }
             score.rrf_score += 1.0 / (HYBRID_RRF_K + rank as f32);
             if is_bm25 {
                 score.bm25_rank = Some(rank);
@@ -2333,11 +2408,10 @@ fn compact_search_text(text: &str, max_chars: usize) -> String {
 
 /// 构造召回评分用的文本。
 ///
-/// 普通摘要仍然只取首行，避免 stop hook 的长尾噪音影响排序；
-/// 但错误日志、SQL、mapper、函数名这类硬线索经常出现在后续行，
-/// 所以额外抽取少量诊断 token 拼进去，保证相似召回能命中真正的问题现场。
+/// 展示摘要可以只取首行，相关性评分必须包含后续正文。
+/// 对超出字符预算的错误日志，另外保留少量诊断标识符。
 fn scoring_search_text(text: &str, max_chars: usize) -> String {
-    let compact = compact_search_text(text, max_chars);
+    let compact = truncate(&text.to_lowercase(), max_chars);
     let diagnostic_terms = diagnostic_search_terms(text);
 
     if diagnostic_terms.is_empty() {
@@ -2420,7 +2494,8 @@ fn is_diagnostic_search_term(term: &str) -> bool {
 /// 把自然语言查询切成较稳的检索词。
 ///
 /// 这里不追求 NLP 级别分词，只做一个足够实用的混合切分：
-/// 英文/数字按连续片段切，中文按连续片段切，再丢掉明显泛词。
+/// 保留代码标识符；中文按连接词和问句边界切开，过滤语气词。
+/// 未识别的复合词仍由混合检索的中文字片段兜底，不需要外部模型。
 fn search_terms(query: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut terms = Vec::new();
@@ -2429,7 +2504,11 @@ fn search_terms(query: &str) -> Vec<String> {
     let mut current_kind = CharKind::Other;
 
     for ch in query.chars() {
-        let kind = classify_char(ch);
+        let kind = if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '/' | ':' | '.') {
+            CharKind::AsciiAlphaNum
+        } else {
+            classify_char(ch)
+        };
         if matches!(kind, CharKind::Other) {
             push_term(&mut current, &mut seen, &mut terms);
             current_kind = CharKind::Other;
@@ -2550,15 +2629,53 @@ fn is_strong_phrase(phrase: &str) -> bool {
 }
 
 fn push_term(current: &mut String, seen: &mut HashSet<String>, terms: &mut Vec<String>) {
-    let candidate = current.trim().to_lowercase();
+    let candidate = current
+        .trim_matches(|ch: char| ch.is_whitespace() || matches!(ch, '_' | '-' | '/' | ':' | '.'))
+        .to_lowercase();
     current.clear();
 
-    if candidate.chars().count() < 2 || is_stop_term(&candidate) {
-        return;
+    let mut split = candidate.clone();
+    if candidate.chars().all(is_cjk) {
+        // Split grammar, not domain-specific words: the same rules apply to every project.
+        for boundary in [
+            "的时候",
+            "为什么",
+            "怎么",
+            "如何",
+            "是否",
+            "哪些",
+            "什么",
+            "以及",
+            "还有",
+            "导致",
+            "和",
+            "与",
+            "及",
+            "是",
+        ] {
+            split = split.replace(boundary, " ");
+        }
     }
-
-    if seen.insert(candidate.clone()) {
-        terms.push(candidate);
+    let parts = split.split_whitespace().flat_map(|part| {
+        // A possessive boundary such as 工作台的课堂启动 separates two subjects;
+        // do not split short words such as 目的 or 的确.
+        let words: Vec<_> = part.split('的').collect();
+        if words.len() > 1 && words.iter().all(|word| word.chars().count() >= 2) {
+            words
+        } else {
+            vec![part]
+        }
+    });
+    for part in parts {
+        let part = part.trim_end_matches(['吗', '呢', '吧']);
+        let part = if part.chars().count() > 2 {
+            part.trim_matches('的')
+        } else {
+            part
+        };
+        if part.chars().count() >= 2 && !is_stop_term(part) && seen.insert(part.to_owned()) {
+            terms.push(part.to_owned());
+        }
     }
 }
 
@@ -2576,6 +2693,16 @@ fn is_stop_term(term: &str) -> bool {
             | "一些"
             | "项目"
             | "工作"
+            | "处理"
+            | "进行"
+            | "我们"
+            | "你们"
+            | "可以"
+            | "需要"
+            | "如何"
+            | "是否"
+            | "哪些"
+            | "什么"
     )
 }
 
@@ -2624,18 +2751,17 @@ fn score_similar_work(
     query_phrases: &[String],
     recency_index: usize,
     hybrid_scores: HybridSearchScores,
-    include_recent_unmatched: bool,
 ) -> Option<SimilarWorkMatch> {
-    let request_text = scoring_search_text(&prompt_run.request_text, 320);
+    let request_text = scoring_search_text(&prompt_run.request_text, 16_000);
     let response_text = prompt_run
         .response_summary
         .as_deref()
-        .map(|text| scoring_search_text(text, 320))
+        .map(|text| scoring_search_text(text, 16_000))
         .or_else(|| {
             prompt_run
                 .response_text
                 .as_deref()
-                .map(|text| scoring_search_text(text, 320))
+                .map(|text| scoring_search_text(text, 16_000))
         })
         .unwrap_or_default();
     let normalized_query = query.trim().to_lowercase();
@@ -2764,11 +2890,22 @@ fn score_similar_work(
         &mut score,
         &mut matched_terms,
         &mut match_reasons,
-        query_terms,
         &hybrid_scores,
     );
 
-    if score > 0.0 || include_recent_unmatched {
+    let headline = request_text
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .unwrap_or_default();
+    relevance::adjust(
+        query,
+        query_terms,
+        headline,
+        &format!("{request_text}\n\n{response_text}"),
+        &mut score,
+        &mut match_reasons,
+    );
+    if score > 0.0 {
         score += recency_bonus(recency_index);
     }
 
@@ -2797,6 +2934,47 @@ fn score_similar_work(
     })
 }
 
+/// Chinese compounds can differ by an inserted qualifier (数据库超时 / 数据库读取超时).
+/// Count distinct overlapping bigrams only as a discounted partial match, never as
+/// multiple independent query words. Exact phrases and code identifiers stay exact.
+fn memory_term_match(term: &str, text: &str) -> (f32, Vec<String>) {
+    if text.contains(term) {
+        return (1.0, vec![term.to_owned()]);
+    }
+    if term.chars().count() < 4 || !term.chars().all(is_cjk) {
+        return (0.0, Vec::new());
+    }
+    let mut grams = Vec::new();
+    push_cjk_ngrams(term, 2, &mut grams);
+    let mut seen = HashSet::new();
+    grams.retain(|gram| seen.insert(gram.clone()));
+    let matched: Vec<_> = grams
+        .iter()
+        .filter(|gram| text.contains(gram.as_str()))
+        .cloned()
+        .collect();
+    if matched.len() < 2 || matched.len() * 2 < grams.len() {
+        return (0.0, Vec::new());
+    }
+    let coverage = 0.5 * matched.len() as f32 / grams.len() as f32;
+    // Report readable original spans, e.g. 编译失败 instead of 编译 / 译失 / 失败.
+    let mut spans: Vec<String> = Vec::new();
+    for gram in matched {
+        if let Some(last) = spans.last_mut() {
+            let mut chars = gram.chars();
+            if last.ends_with(chars.next().unwrap()) {
+                let joined = format!("{last}{}", chars.collect::<String>());
+                if term.contains(&joined) && text.contains(&joined) {
+                    *last = joined;
+                    continue;
+                }
+            }
+        }
+        spans.push(gram);
+    }
+    (coverage, spans)
+}
+
 fn score_similar_prompt_memory(
     prompt_memory: &PromptMemory,
     topics_by_id: &HashMap<Uuid, MemoryTopic>,
@@ -2808,27 +2986,39 @@ fn score_similar_prompt_memory(
 ) -> Option<SimilarPromptMemoryMatch> {
     let topic_key = memory_topic_key(prompt_memory, topics_by_id);
     let topic_title = memory_topic_title(prompt_memory, topics_by_id, &topic_key);
-    let memory_text = scoring_search_text(
-        &[
-            topic_key.as_str(),
-            topic_title.as_str(),
-            prompt_memory.scope_key.as_str(),
-            prompt_memory.title.as_str(),
-            prompt_memory.prompt.as_str(),
-            prompt_memory.rationale.as_deref().unwrap_or_default(),
-            prompt_memory.remark.as_deref().unwrap_or_default(),
-        ]
-        .join(" "),
-        500_000,
-    );
+    // Score the full card. A Markdown heading must not hide the rest of the body.
+    // Topic/scope/remarks remain searchable, but cannot carry the same weight as
+    // the card's own title and content (topics can lag behind a card update).
+    let title = prompt_memory.title.to_lowercase();
+    let body = prompt_memory.prompt.to_lowercase();
+    let context = [
+        topic_key.as_str(),
+        topic_title.as_str(),
+        prompt_memory.scope_key.as_str(),
+        prompt_memory.rationale.as_deref().unwrap_or_default(),
+        prompt_memory.remark.as_deref().unwrap_or_default(),
+    ]
+    .join(" ")
+    .to_lowercase();
+    let field_weight = |term: &str| {
+        if title.contains(term) {
+            2.0
+        } else if body.contains(term) {
+            1.0
+        } else if context.contains(term) {
+            0.25
+        } else {
+            0.0
+        }
+    };
     let normalized_query = query.trim().to_lowercase();
     let mut score = 0.0_f32;
     let mut matched_terms = Vec::new();
     let mut match_reasons = Vec::new();
     let mut phrase_match_count = 0_usize;
 
-    if normalized_query.chars().count() >= 2 && memory_text.contains(&normalized_query) {
-        score += 12.0;
+    if normalized_query.chars().count() >= 2 && field_weight(&normalized_query) > 0.0 {
+        score += 12.0 * field_weight(&normalized_query);
         matched_terms.push(normalized_query.clone());
         match_reasons.push("归纳记忆命中了完整查询短语".to_string());
     }
@@ -2838,8 +3028,9 @@ fn score_similar_prompt_memory(
             continue;
         }
 
-        if memory_text.contains(phrase) {
-            score += phrase_weight(phrase) * 2.6;
+        let weight = field_weight(phrase);
+        if weight > 0.0 {
+            score += phrase_weight(phrase) * 2.6 * weight;
             phrase_match_count += 1;
             matched_terms.push(phrase.clone());
         }
@@ -2848,10 +3039,27 @@ fn score_similar_prompt_memory(
         match_reasons.push(format!("归纳记忆命中了 {phrase_match_count} 个精确短语"));
     }
 
+    let mut covered_weight = 0.0;
     for term in query_terms {
-        if memory_text.contains(term) && !matched_terms.contains(term) {
-            score += term_weight(term) * 2.0;
-            matched_terms.push(term.clone());
+        let title_match = memory_term_match(term, &title);
+        let body_match = memory_term_match(term, &body);
+        let context_match = memory_term_match(term, &context);
+        covered_weight += term_weight(term) * title_match.0.max(body_match.0);
+        let (weight, words) = [
+            (title_match.0 * 2.0, title_match.1),
+            body_match,
+            (context_match.0 * 0.25, context_match.1),
+        ]
+        .into_iter()
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap();
+        if weight > 0.0 && !matched_terms.contains(term) {
+            score += term_weight(term) * 2.0 * weight;
+            for word in words {
+                if !matched_terms.contains(&word) {
+                    matched_terms.push(word);
+                }
+            }
         }
     }
     if !matched_terms.is_empty() && !match_reasons.iter().any(|reason| reason.contains("关键词"))
@@ -2860,6 +3068,27 @@ fn score_similar_prompt_memory(
             "归纳记忆命中了 {} 个查询关键词",
             matched_terms.len()
         ));
+    }
+
+    // Reward coverage of distinct query concepts, not repeated mentions of one
+    // ambiguous word. Topic-only matches do not satisfy this content coverage.
+    let total_weight: f32 = query_terms.iter().map(|term| term_weight(term)).sum();
+    if total_weight > 0.0 && covered_weight > 0.0 {
+        let coverage = covered_weight / total_weight;
+        score += 20.0 * coverage;
+        match_reasons.push(format!(
+            "标题与正文覆盖 {:.0}% 的查询词权重",
+            coverage * 100.0
+        ));
+    }
+
+    // An explicit whole topic name is a navigation query, not incidental topic
+    // overlap. Preserve that intent even when many newer titles match one word.
+    if normalized_query == topic_key.trim().to_lowercase()
+        || normalized_query == topic_title.trim().to_lowercase()
+    {
+        score += 24.0;
+        match_reasons.push("查询精确匹配完整话题名称".to_string());
     }
 
     if normalized_query.contains(&prompt_memory.id.to_string()) {
@@ -2877,9 +3106,21 @@ fn score_similar_prompt_memory(
         &mut score,
         &mut matched_terms,
         &mut match_reasons,
-        query_terms,
         hybrid_scores,
     );
+
+    if normalized_query != topic_key.trim().to_lowercase()
+        && normalized_query != topic_title.trim().to_lowercase()
+    {
+        relevance::adjust(
+            query,
+            query_terms,
+            &title,
+            &body,
+            &mut score,
+            &mut match_reasons,
+        );
+    }
 
     if score <= 0.0 {
         return None;
@@ -2910,7 +3151,7 @@ fn score_similar_prompt_memory(
 
 fn build_recall_explanation(query_terms: &[String], query_phrases: &[String]) -> RecallExplanation {
     RecallExplanation {
-        strategy: "按话题召回相关完整记忆卡片与来源 runs；按语义相关度和更新时间排序，过滤低相关尾部结果，话题按最佳记忆相关度排序。"
+        strategy: "近期、历史关键词与记忆来源候选合并去重；优先标题/请求直接涉及的问题及同段落多线索覆盖，结合 BM25 与词向量 RRF 排名，过滤弱相关尾部。"
             .to_string(),
         query_terms: query_terms.iter().take(12).cloned().collect(),
         query_phrases: query_phrases.iter().take(8).cloned().collect(),
@@ -2918,9 +3159,10 @@ fn build_recall_explanation(query_terms: &[String], query_phrases: &[String]) ->
             "matched_terms：查询词或短语命中 request/summary/memory 文本".to_string(),
             "matched_tags：查询命中 prompt_run_tags 的类型、值、展示名或 evidence".to_string(),
             "hybrid_scores.bm25_*：关键词召回分和排名".to_string(),
-            "hybrid_scores.vector_*：本地轻量词向量语义分和排名".to_string(),
-            "hybrid_scores.rrf_score：BM25 与向量排名的 Reciprocal Rank Fusion 融合分".to_string(),
-            "完整卡片：按正文相关度排序，updated_at 保证长期更新的旧卡片仍可进入候选池".to_string(),
+            "hybrid_scores.vector_*：本地词频与同义词扩展的相似度和排名，不是大模型 embedding".to_string(),
+            "hybrid_scores.rrf_score：融合 BM25 与词向量排名，不再重复叠加原始分值".to_string(),
+            "完整卡片：标题优先、全文匹配、查询词覆盖率加分；话题等信息降权辅助，完整话题名精确查询仍优先".to_string(),
+            "复杂问题：同段落覆盖及所问动作/状态优先；单一通用词命中降权，不据此认定任务已完成".to_string(),
             "match_reasons：人工可读的主要加分或降权原因".to_string(),
         ],
     }
@@ -2996,26 +3238,24 @@ fn add_hybrid_match_signals(
     score: &mut f32,
     matched_terms: &mut Vec<String>,
     match_reasons: &mut Vec<String>,
-    query_terms: &[String],
     hybrid_scores: &HybridSearchScores,
 ) {
-    // 这里把 Hybrid Search 的结果折回原有手写评分体系，保持 MCP 响应结构稳定。
+    // Fuse ranks only. Adding raw BM25 again would double count lexical matches
+    // and overwhelm the bounded vector score; raw scores stay in the explanation.
     if hybrid_scores.bm25_score > 0.0 {
-        *score += hybrid_scores.bm25_score * 1.4;
         if let Some(rank) = hybrid_scores.bm25_rank {
             match_reasons.push(format!("Hybrid Search: BM25 关键词召回第 {rank} 名"));
         }
     }
 
     if hybrid_scores.vector_score >= HYBRID_VECTOR_INCLUDE_THRESHOLD {
-        *score += hybrid_scores.vector_score * 18.0;
         if let Some(rank) = hybrid_scores.vector_rank {
             match_reasons.push(format!("Hybrid Search: 向量语义召回第 {rank} 名"));
         }
     }
 
     if hybrid_scores.rrf_score > 0.0 {
-        *score += hybrid_scores.rrf_score * 900.0;
+        *score += hybrid_scores.rrf_score * 600.0;
         match_reasons.push(format!(
             "Hybrid Search: RRF 融合分 {:.4}",
             hybrid_scores.rrf_score
@@ -3026,7 +3266,8 @@ fn add_hybrid_match_signals(
         || hybrid_scores.vector_score >= HYBRID_VECTOR_INCLUDE_THRESHOLD)
         && matched_terms.is_empty()
     {
-        matched_terms.extend(query_terms.iter().take(6).cloned());
+        // A synonym/vector hit is not proof that every query word occurs in the card.
+        matched_terms.extend(hybrid_scores.matched_terms.iter().take(8).cloned());
     }
 }
 
@@ -3772,7 +4013,7 @@ mod tests {
         let terms = search_terms("获取 map 的函数");
         assert!(terms.contains(&"获取".to_string()));
         assert!(terms.contains(&"map".to_string()));
-        assert!(terms.contains(&"的函数".to_string()));
+        assert!(terms.contains(&"函数".to_string()));
     }
 
     #[test]
@@ -3836,7 +4077,6 @@ mod tests {
                 .get(&dns_run.id.to_string())
                 .cloned()
                 .unwrap_or_default(),
-            true,
         )
         .expect("dns run should score");
         let dns_hybrid_score = hybrid_scores
@@ -3855,7 +4095,6 @@ mod tests {
             &query_phrases,
             3,
             generic_hybrid_score.clone(),
-            true,
         )
         .expect("generic url run should score");
 
@@ -3897,7 +4136,6 @@ mod tests {
             ),
             0,
             HybridSearchScores::default(),
-            true,
         )
         .expect("should match similar work");
 
@@ -3979,7 +4217,6 @@ mod tests {
             &search_phrases("补一个 map 查询工具", &search_terms("补一个 map 查询工具")),
             1,
             HybridSearchScores::default(),
-            true,
         )
         .expect("request match should score");
         let response_score = score_similar_work(
@@ -3990,7 +4227,6 @@ mod tests {
             &search_phrases("补一个 map 查询工具", &search_terms("补一个 map 查询工具")),
             1,
             HybridSearchScores::default(),
-            true,
         )
         .expect("response match should score");
 
@@ -3998,7 +4234,7 @@ mod tests {
     }
 
     #[test]
-    fn similar_work_keeps_strong_untagged_text_above_generic_tag_noise() {
+    fn similar_work_keeps_strong_untagged_text_and_drops_unrelated_recent_tag_noise() {
         let strong_untagged = build_prompt_run(
             "那就是可以将 prompt_memory 接入到im ，然后通过task ，然后对接llm ，im 里面去人工确认用那个，是不是这个流程就闭环了",
             Some("确认 prompt_memory 候选、LLM 归纳、IM 人工确认这条长期记忆闭环。"),
@@ -4025,7 +4261,6 @@ mod tests {
             &query_phrases,
             3,
             HybridSearchScores::default(),
-            true,
         )
         .expect("strong text match should score");
         let generic_score = score_similar_work(
@@ -4036,15 +4271,12 @@ mod tests {
             &query_phrases,
             3,
             HybridSearchScores::default(),
-            true,
-        )
-        .expect("generic text match should score");
+        );
 
+        assert!(strong_score.similarity_score > 0.0);
         assert!(
-            strong_score.similarity_score > generic_score.similarity_score,
-            "{} should outrank {}",
-            strong_score.similarity_score,
-            generic_score.similarity_score
+            generic_score.is_none(),
+            "recency and unrelated tags must not turn an unmatched run into a result"
         );
         assert!(strong_score
             .match_reasons
@@ -4105,7 +4337,6 @@ mod tests {
             &query_phrases,
             3,
             HybridSearchScores::default(),
-            true,
         )
         .expect("implementation run should score");
         let verification_score = score_similar_work(
@@ -4116,7 +4347,6 @@ mod tests {
             &query_phrases,
             3,
             HybridSearchScores::default(),
-            true,
         )
         .expect("verification run should still score");
 
@@ -4154,7 +4384,6 @@ mod tests {
             &query_phrases,
             5,
             HybridSearchScores::default(),
-            true,
         )
         .expect("exact error run should score");
         let generic_score = score_similar_work(
@@ -4165,7 +4394,6 @@ mod tests {
             &query_phrases,
             0,
             HybridSearchScores::default(),
-            true,
         )
         .expect("generic digest run should still score");
 

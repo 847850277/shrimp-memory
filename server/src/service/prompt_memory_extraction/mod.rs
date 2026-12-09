@@ -1,11 +1,12 @@
+mod select_for_match;
 mod parser;
 mod prompt_builder;
 mod text;
 mod types;
 
 // prompt_memory 抽取拆成两段主流程：
-// 1. 从 run 摘要卡片 + tags 生成完整记忆候选；
-// 2. 仅在同项目完整记忆中做语义治理。话题归类由独立 worker 完成。
+// 1. 读原文、选择并核对同一中心点，匹配通过后接受简洁记忆；
+// 2. 对照同项目旧卡创建/融合，保存实际采用来源。不增加审核调用。
 use std::{collections::HashSet, time::Duration};
 
 use anyhow::{anyhow, ensure, Context, Result};
@@ -20,13 +21,14 @@ use crate::{
     domain::{
         validate_prompt_memory_size, PromptMemory, PromptMemoryCandidate, PromptMemorySizeError,
         PromptRun, PromptRunTag,
+        PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS, PROMPT_MEMORY_TITLE_MAX_CHARS,
     },
 };
 
 use super::llm_client::{
     build_llm_http_client, is_non_retryable_llm_error, is_rate_limited_llm_error,
     llm_provider_attempts, llm_provider_retry_delay, send_llm_request, ChatCompletionRequest,
-    ChatMessage,
+    ChatMessage, LlmOutputTruncatedError,
 };
 #[cfg(test)]
 use crate::config::{LlmProvider, PromptRunLogMode};
@@ -36,7 +38,7 @@ use parser::{
 };
 use prompt_builder::{
     build_dedup_user_prompt, build_lifecycle_user_prompt, build_pool_user_prompt,
-    build_size_feedback,
+    build_size_feedback, build_truncation_feedback,
 };
 use text::{load_system_prompt, normalize_scope_key_segment};
 #[cfg(test)]
@@ -50,10 +52,7 @@ pub(crate) use types::{
 const PROMPT_MEMORY_EXTRACT_PROMPT_PATH: &str = "prompts/prompt_memory_extract.md";
 const PROMPT_MEMORY_DEDUP_PROMPT_PATH: &str = "prompts/prompt_memory_dedup.md";
 const PROMPT_MEMORY_LIFECYCLE_PROMPT_PATH: &str = "prompts/prompt_memory_lifecycle.md";
-const PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS: usize = 128;
 const PROMPT_MEMORY_DEDUP_EXISTING_LIMIT: usize = 12;
-const PROMPT_MEMORY_EXTRACT_MAX_TOKENS: u32 = 8_192;
-const PROMPT_MEMORY_DEDUP_MAX_TOKENS: u32 = 16_384;
 const PROMPT_MEMORY_LIFECYCLE_MAX_TOKENS: u32 = 4_096;
 
 /// 从未提取 run 候选池中选择一个主题簇，生成知识点候选并判断与已有知识点的关系。
@@ -158,6 +157,7 @@ async fn extract_pool_with_llm(
         prompt_run_tags,
         existing_prompt_memories,
         load_system_prompt(PROMPT_MEMORY_EXTRACT_PROMPT_PATH)?,
+        None,
     )
     .await
 }
@@ -169,9 +169,9 @@ async fn extract_pool_with_llm_using_prompt(
     prompt_run_tags: &[PromptRunTag],
     existing_prompt_memories: &[PromptMemory],
     system_prompt: String,
+    dedup_system_prompt_override: Option<String>,
 ) -> Result<Option<PromptMemoryPoolExtraction>> {
     let min_selected_runs = job_config.min_selected_runs;
-    let max_selected_runs = job_config.max_selected_runs;
     let tagged_run_ids = prompt_run_tags
         .iter()
         .map(|tag| tag.prompt_run_id)
@@ -188,22 +188,23 @@ async fn extract_pool_with_llm_using_prompt(
         min_selected_runs
     );
     let prompt_runs = eligible_prompt_runs.as_slice();
-    let max_tokens = job_config.max_tokens.min(PROMPT_MEMORY_EXTRACT_MAX_TOKENS);
-    // 归纳阶段喂摘要卡片 + 结构化 tags + 精简请求限定片段。
+    let max_selected_runs = prompt_runs.len();
+    let max_tokens = job_config.max_tokens;
+    // 摘要只作选题索引；原文与提炼在同一次调用内提供。
     let user_prompt = build_pool_user_prompt(
         prompt_runs,
         prompt_run_tags,
         min_selected_runs,
-        max_selected_runs,
-    );
+    )?;
     let client = build_llm_http_client(config.timeout_seconds).context(
         "failed to build OpenAI-compatible LLM client for prompt memory pool extraction",
     )?;
     let url = config.chat_completions_url()?;
     let mut last_error = None;
     let max_attempts = llm_provider_attempts(job_config.max_attempts);
-    let mut oversized_selection = false;
     let mut size_feedback = None;
+    let mut selection_feedback = None;
+    let mut truncation_feedback = None;
 
     // provider 网关偶发 504/空响应时重试；全部失败则不上写，防止坏结果污染 prompt_memories。
     for attempt in 1..=max_attempts {
@@ -211,15 +212,13 @@ async fn extract_pool_with_llm_using_prompt(
             ChatMessage::system(system_prompt.clone()),
             ChatMessage::user(user_prompt.clone()),
         ];
-        if oversized_selection {
-            // Recompute both selection AND body; silently clipping IDs would drop evidence.
-            messages.push(ChatMessage::user(json!({
-                "selection_feedback": "上一轮 selected_card_ids 数量超过上限，结果未入库。请重新选择一个更小的完整主题簇，重新生成仅依据本次所选卡片的完整正文。其他卡片会留给后续轮次，不必一次纳入。输出前数清去重后的 selected_card_ids，严格遵守最小与最大数量。",
-                "min_selected_cards": min_selected_runs,
-                "max_selected_cards": max_selected_runs,
-            }).to_string()));
-        }
         if let Some(feedback) = &size_feedback {
+            messages.push(ChatMessage::user(feedback));
+        }
+        if let Some(feedback) = &selection_feedback {
+            messages.push(ChatMessage::user(feedback));
+        }
+        if let Some(feedback) = &truncation_feedback {
             messages.push(ChatMessage::user(feedback));
         }
         let request = ChatCompletionRequest::with_max_tokens(config, messages, max_tokens);
@@ -248,8 +247,8 @@ async fn extract_pool_with_llm_using_prompt(
             None,
         )
         .await
-        .and_then(|content| parse_prompt_memory_pool_response(&content))
-        .and_then(|selection| {
+        .and_then(|content| {
+            let selection = parse_prompt_memory_pool_response(&content)?;
             build_pool_extraction_from_llm_response(
                 prompt_runs,
                 prompt_run_tags,
@@ -257,7 +256,6 @@ async fn extract_pool_with_llm_using_prompt(
                 config.provider.as_str(),
                 &config.model,
                 min_selected_runs,
-                max_selected_runs,
             )
         });
 
@@ -268,14 +266,21 @@ async fn extract_pool_with_llm_using_prompt(
                     &client,
                     &url,
                     candidate,
+                    prompt_run_tags,
                     existing_prompt_memories,
                     job_config,
+                    dedup_system_prompt_override,
                 )
                 .await;
             }
             Ok(other) => return Ok(Some(other)),
             Err(error) => {
-                oversized_selection |= error.to_string().contains("exceeds maximum");
+                if error.downcast_ref::<LlmOutputTruncatedError>().is_some() {
+                    truncation_feedback = Some(build_truncation_feedback(max_tokens, false));
+                }
+                if let Some(error) = error.downcast_ref::<select_for_match::MatchError>() {
+                    selection_feedback = Some(select_for_match::feedback(error));
+                }
                 if let Some(size_error) = error.downcast_ref::<PromptMemorySizeError>() {
                     size_feedback = Some(build_size_feedback(size_error, false));
                 }
@@ -316,30 +321,12 @@ async fn dedupe_candidate_with_llm(
     client: &reqwest::Client,
     url: &str,
     candidate: PromptMemoryCandidate,
-    existing_prompt_memories: &[PromptMemory],
-    job_config: &PromptMemoryExtractJobConfig,
-) -> Result<Option<PromptMemoryPoolExtraction>> {
-    dedupe_candidate_with_llm_using_prompt(
-        config,
-        client,
-        url,
-        candidate,
-        existing_prompt_memories,
-        job_config,
-        None,
-    )
-    .await
-}
-
-async fn dedupe_candidate_with_llm_using_prompt(
-    config: &LlmDigestConfig,
-    client: &reqwest::Client,
-    url: &str,
-    candidate: PromptMemoryCandidate,
+    prompt_run_tags: &[PromptRunTag],
     existing_prompt_memories: &[PromptMemory],
     job_config: &PromptMemoryExtractJobConfig,
     system_prompt_override: Option<String>,
 ) -> Result<Option<PromptMemoryPoolExtraction>> {
+    candidate.validate_for_write("create", None)?;
     let similar_prompt_memories = similar_existing_prompt_memories(
         &candidate,
         existing_prompt_memories,
@@ -359,10 +346,12 @@ async fn dedupe_candidate_with_llm_using_prompt(
         Some(prompt) => prompt,
         None => load_system_prompt(PROMPT_MEMORY_DEDUP_PROMPT_PATH)?,
     };
-    let max_tokens = job_config.max_tokens.max(PROMPT_MEMORY_DEDUP_MAX_TOKENS);
+    let max_tokens = job_config.max_tokens;
     let user_prompt = build_dedup_user_prompt(&candidate, &similar_prompt_memories);
     let mut last_error = None;
     let mut size_feedback = None;
+    let mut selection_feedback = None;
+    let mut truncation_feedback = None;
     let max_attempts = llm_provider_attempts(job_config.max_attempts);
 
     // 治理失败保留未消费的来源供任务重试，不把失败变成额外的新卡片。
@@ -372,6 +361,12 @@ async fn dedupe_candidate_with_llm_using_prompt(
             ChatMessage::user(user_prompt.clone()),
         ];
         if let Some(feedback) = &size_feedback {
+            messages.push(ChatMessage::user(feedback));
+        }
+        if let Some(feedback) = &selection_feedback {
+            messages.push(ChatMessage::user(feedback));
+        }
+        if let Some(feedback) = &truncation_feedback {
             messages.push(ChatMessage::user(feedback));
         }
         let request = ChatCompletionRequest::with_max_tokens(config, messages, max_tokens);
@@ -397,22 +392,40 @@ async fn dedupe_candidate_with_llm_using_prompt(
             None,
         )
         .await
-        .and_then(|content| parse_prompt_memory_dedup_response(&content))
         // Validation belongs inside the retry loop, before any result is persisted.
         // Each attempt starts from the original candidate, never a rejected body.
-        .and_then(|decision| {
-            build_pool_extraction_from_dedup_response(
-                candidate.clone(),
+        .and_then(|content| {
+            let decision = parse_prompt_memory_dedup_response(&content)?;
+            let mut final_candidate = candidate.clone();
+            if let Some(ids) = &decision.selected_card_ids {
+                if let Some(skip) = select_for_match::narrow_sources(
+                    &mut final_candidate, ids, prompt_run_tags, job_config.min_selected_runs,
+                )? {
+                    return Ok(Some(PromptMemoryPoolExtraction::Skip(skip)));
+                }
+            }
+            let mut extraction = build_pool_extraction_from_dedup_response(
+                final_candidate,
                 &similar_prompt_memories,
                 decision,
-            )
+            )?;
+            if let Some(extraction) = &mut extraction {
+                select_for_match::approve_governance(&candidate, &similar_prompt_memories, extraction)?;
+            }
+            Ok(extraction)
         });
 
         match result {
             Ok(extraction) => return Ok(extraction),
             Err(error) => {
+                if error.downcast_ref::<LlmOutputTruncatedError>().is_some() {
+                    truncation_feedback = Some(build_truncation_feedback(max_tokens, true));
+                }
                 if let Some(size_error) = error.downcast_ref::<PromptMemorySizeError>() {
                     size_feedback = Some(build_size_feedback(size_error, true));
+                }
+                if let Some(error) = error.downcast_ref::<select_for_match::MatchError>() {
+                    selection_feedback = Some(select_for_match::feedback(error));
                 }
                 let non_retryable = is_non_retryable_llm_error(&error);
                 let rate_limited = is_rate_limited_llm_error(&error);
@@ -542,7 +555,6 @@ fn build_pool_extraction_from_llm_response(
     provider: &str,
     model: &str,
     min_selected_runs: usize,
-    max_selected_runs: usize,
 ) -> Result<PromptMemoryPoolExtraction> {
     if let Some(reason) = memory.skip_reason {
         return Ok(PromptMemoryPoolExtraction::Skip(
@@ -551,48 +563,11 @@ fn build_pool_extraction_from_llm_response(
             },
         ));
     }
-    // 新协议优先使用 selected_card_ids：LLM 只选择卡片，真实 run/tag 绑定由服务端回查。
-    // 旧的 source_prompt_run_ids/source_prompt_run_tag_ids 仍保留解析，兼容历史响应。
-    let card_run_ids =
-        run_ids_for_card_ids(memory.selected_card_ids.unwrap_or_default(), prompt_runs);
-    let explicit_run_ids = unique_existing_run_ids(
-        memory.source_prompt_run_ids.unwrap_or_default(),
-        prompt_runs,
-    );
-    let selected_tag_ids_from_response = unique_existing_tag_ids(
-        memory.source_prompt_run_tag_ids.unwrap_or_default(),
-        prompt_run_tags,
-    );
-    let selected_run_ids = if !card_run_ids.is_empty() {
-        card_run_ids
-    } else if !explicit_run_ids.is_empty() {
-        explicit_run_ids
-    } else {
-        run_ids_for_tag_ids(
-            &selected_tag_ids_from_response,
-            prompt_run_tags,
-            prompt_runs,
-        )
+    // Match the selected records before accepting or validating the summary body.
+    let sources = match select_for_match::select_sources(&memory, prompt_runs, prompt_run_tags, min_selected_runs)? {
+        select_for_match::Selection::Matched(sources) => sources,
+        select_for_match::Selection::Skip(skip) => return Ok(PromptMemoryPoolExtraction::Skip(skip)),
     };
-    ensure!(
-        !selected_run_ids.is_empty(),
-        "prompt memory pool selected no valid runs"
-    );
-    if selected_run_ids.len() < min_selected_runs {
-        return Ok(PromptMemoryPoolExtraction::Skip(
-            PromptMemorySkipCandidate {
-                reason: Some(format!(
-                "selected {} runs, below minimum of {min_selected_runs}; waiting for more evidence",
-                selected_run_ids.len()
-            )),
-            },
-        ));
-    }
-    ensure!(
-        selected_run_ids.len() <= max_selected_runs,
-        "selected {} runs exceeds maximum {max_selected_runs}",
-        selected_run_ids.len()
-    );
     let title = memory
         .title
         .context("prompt memory pool title must not be empty")?;
@@ -601,48 +576,15 @@ fn build_pool_extraction_from_llm_response(
         .context("prompt memory pool content must not be empty")?;
     validate_prompt_memory_size(&prompt, None)?;
 
-    let selected_run_id_set = selected_run_ids.iter().copied().collect::<HashSet<_>>();
-    // 如果 LLM 没返回 tag_id，就按选中的 run 自动绑定全部 active tags；
-    // tag 归属由数据库事实决定，不交给 LLM 猜。
-    let selected_tag_ids = if selected_tag_ids_from_response.is_empty() {
-        prompt_run_tags
-            .iter()
-            .filter(|tag| selected_run_id_set.contains(&tag.prompt_run_id))
-            .map(|tag| tag.id)
-            .collect::<Vec<_>>()
-    } else {
-        selected_tag_ids_from_response
-            .into_iter()
-            .filter(|tag_id| {
-                prompt_run_tags.iter().any(|tag| {
-                    tag.id == *tag_id && selected_run_id_set.contains(&tag.prompt_run_id)
-                })
-            })
-            .collect::<Vec<_>>()
-    };
-    ensure!(
-        !selected_tag_ids.is_empty(),
-        "prompt memory pool selected no active source tags"
-    );
-
-    let selected_project = prompt_runs
-        .iter()
-        .find(|run| selected_run_id_set.contains(&run.id))
-        .and_then(|run| run.project.clone())
-        .unwrap_or_else(|| "unknown".to_string());
-    ensure!(
-        prompt_runs
-            .iter()
-            .filter(|run| selected_run_id_set.contains(&run.id))
-            .all(|run| run.project.as_deref() == Some(selected_project.as_str())),
-        "selected source runs must belong to the same project"
-    );
+    let selected_project = sources.project;
+    let selected_run_ids = sources.run_ids;
+    let selected_tag_ids = sources.tag_ids;
     let scope_key = memory
         .scope_key
         .unwrap_or_else(|| default_scope_key(&selected_project));
     let now = Utc::now();
 
-    Ok(PromptMemoryPoolExtraction::Create(PromptMemoryCandidate {
+    let mut candidate = PromptMemoryCandidate {
         id: deterministic_candidate_id(&selected_project, &scope_key, &selected_run_ids),
         scope_key,
         project: Some(selected_project),
@@ -654,19 +596,23 @@ fn build_pool_extraction_from_llm_response(
         source_prompt_run_tag_ids: selected_tag_ids,
         confidence: memory.confidence,
         metadata: json!({
-            "version": "prompt_memory_extract_v6_simple",
+            "version": super::PROMPT_MEMORY_EXTRACT_PROMPT_VERSION,
             "source": "llm_pool_worker",
             "provider": provider,
             "model": model,
-            "input_shape": "digest_cards_pool",
+            "input_shape": "original_sources_with_digest_index",
             "generated_at": now,
             "prompt_run_pool_count": prompt_runs.len(),
             "prompt_run_tag_pool_count": prompt_run_tags.len(),
             "min_selected_runs": min_selected_runs,
-            "max_selected_runs": max_selected_runs
+            "max_selected_runs": prompt_runs.len(),
+            "selection": sources.metadata,
         }),
+        source_documents: sources.documents,
         created_at: now,
-    }))
+    };
+    select_for_match::seal(&mut candidate, "create", None);
+    Ok(PromptMemoryPoolExtraction::Create(candidate))
 }
 
 fn build_pool_extraction_from_dedup_response(
@@ -688,6 +634,17 @@ fn build_pool_extraction_from_dedup_response(
         reason=?reason, "prompt memory governance decision selected");
     let extraction = match action {
         "create" => {
+            // Governance normally reuses the already checked summary. If its
+            // in-call source review corrects it, persist that final version.
+            if let Some(title) = decision.title {
+                ensure!(!title.trim().is_empty(), "create requires a non-empty title");
+                candidate.title = title;
+            }
+            if let Some(prompt) = decision.prompt {
+                candidate.prompt = prompt;
+            }
+            candidate.rationale = decision.rationale.or(candidate.rationale);
+            candidate.remark = decision.remark.or(candidate.remark);
             validate_prompt_memory_size(&candidate.prompt, None)?;
             PromptMemoryPoolExtraction::Create(candidate)
         }
@@ -727,7 +684,13 @@ fn build_pool_extraction_from_dedup_response(
                 candidate.rationale = decision.rationale.or(target.rationale.clone());
                 candidate.remark = decision.remark.or(target.remark.clone());
                 candidate.scope_key = target.scope_key.clone();
-                target.next_revision(Some(&candidate))?;
+                ensure!(
+                    !candidate.title.trim().is_empty(),
+                    "update_memory requires complete title"
+                );
+                validate_prompt_memory_size(
+                    &candidate.prompt, Some(target.prompt.chars().count()),
+                )?;
                 PromptMemoryPoolExtraction::UpdateMemory(PromptMemoryUpdateCandidate {
                     candidate,
                     target_prompt_memory_id: id,
@@ -800,63 +763,6 @@ fn candidate_search_text(candidate: &PromptMemoryCandidate) -> String {
     .join("\n")
 }
 
-fn unique_existing_run_ids(values: Vec<Uuid>, prompt_runs: &[PromptRun]) -> Vec<Uuid> {
-    let existing = prompt_runs.iter().map(|run| run.id).collect::<HashSet<_>>();
-    let mut seen = HashSet::new();
-    values
-        .into_iter()
-        .filter(|value| existing.contains(value) && seen.insert(*value))
-        .collect()
-}
-
-fn run_ids_for_card_ids(card_ids: Vec<usize>, prompt_runs: &[PromptRun]) -> Vec<Uuid> {
-    let mut seen = HashSet::new();
-    card_ids
-        .into_iter()
-        .filter_map(|card_id| card_id.checked_sub(1))
-        .filter_map(|index| prompt_runs.get(index))
-        .map(|run| run.id)
-        .filter(|run_id| seen.insert(*run_id))
-        .collect()
-}
-
-fn unique_existing_tag_ids(values: Vec<Uuid>, prompt_run_tags: &[PromptRunTag]) -> Vec<Uuid> {
-    let existing = prompt_run_tags
-        .iter()
-        .map(|tag| tag.id)
-        .collect::<HashSet<_>>();
-    let mut seen = HashSet::new();
-    values
-        .into_iter()
-        .filter(|value| existing.contains(value) && seen.insert(*value))
-        .collect()
-}
-
-fn run_ids_for_tag_ids(
-    tag_ids: &[Uuid],
-    prompt_run_tags: &[PromptRunTag],
-    prompt_runs: &[PromptRun],
-) -> Vec<Uuid> {
-    let source_tag_ids = tag_ids.iter().copied().collect::<HashSet<_>>();
-    let existing_run_ids = prompt_runs.iter().map(|run| run.id).collect::<HashSet<_>>();
-    unique_uuids(
-        prompt_run_tags
-            .iter()
-            .filter(|tag| source_tag_ids.contains(&tag.id))
-            .filter(|tag| existing_run_ids.contains(&tag.prompt_run_id))
-            .map(|tag| tag.prompt_run_id)
-            .collect(),
-    )
-}
-
-fn unique_uuids(values: Vec<Uuid>) -> Vec<Uuid> {
-    let mut seen = HashSet::new();
-    values
-        .into_iter()
-        .filter(|value| seen.insert(*value))
-        .collect()
-}
-
 fn deterministic_candidate_id(
     project: &str,
     scope_key: &str,
@@ -882,20 +788,27 @@ fn default_scope_key(project: &str) -> String {
 pub(super) fn extract_test_selection(
     runs: &[PromptRun],
     tags: &[PromptRunTag],
-    response: serde_json::Value,
+    mut response: serde_json::Value,
 ) -> Result<PromptMemoryPoolExtraction> {
+    // Source-binding fixtures use an explicit match; protocol tests parse raw responses directly.
+    if response.get("select_for_match").is_none() && response.get("selected_card_ids").is_some() {
+        response["select_for_match"] = json!({"center":"测试主题","matched_card_ids":response["selected_card_ids"]});
+    }
     let parsed = parse_prompt_memory_pool_response(&response.to_string())?;
-    build_pool_extraction_from_llm_response(runs, tags, parsed, "test", "model", 3, 8)
+    build_pool_extraction_from_llm_response(runs, tags, parsed, "test", "model", 3)
 }
 
 #[cfg(test)]
 mod tests {
+    mod select_for_match;
     mod project_boundaries;
     mod size_guards;
+    mod output_limits;
+    mod source_selection;
     use super::*;
 
     #[test]
-    fn build_pool_user_prompt_includes_digest_cards_and_tags_without_catalog() {
+    fn build_pool_user_prompt_includes_originals_and_digest_index_without_catalog() {
         let run_id = Uuid::new_v4();
         let tag = build_test_tag(
             run_id,
@@ -908,22 +821,22 @@ mod tests {
         let run = build_test_run(
             run_id,
             "本地已改为 10 分钟，尚未重建容器",
-            Some("完整回复正文不应该默认进入 prompt_memory 提取输入"),
+            Some("完整回复正文直接进入 prompt_memory 提取输入"),
             Some("一句话摘要来自 prompt_runs。"),
             json!({}),
         );
-        let prompt = build_pool_user_prompt(&[run], &[tag], 1, 3);
+        let prompt = build_pool_user_prompt(&[run], &[tag], 1).unwrap();
 
         assert!(prompt.contains("digest_cards"));
         assert!(!prompt.contains("existing_topics"));
         assert!(prompt.contains("card_id"));
         assert!(prompt.contains("一句话摘要来自 prompt_runs"));
         assert!(!prompt.contains("topic=记忆绑定"));
-        assert!(!prompt.contains("本地已改为 10 分钟"));
+        assert!(prompt.contains("本地已改为 10 分钟"));
         assert!(prompt.contains("selected_card_ids_required"));
         assert!(!prompt.contains("多条 tag 指向 prompt_memory 绑定流程"));
         assert!(!prompt.contains("通过标签摘要沉淀长期记忆"));
-        assert!(!prompt.contains("完整回复正文不应该默认进入"));
+        assert!(prompt.contains("完整回复正文直接进入"));
     }
 
     #[test]
@@ -941,6 +854,7 @@ mod tests {
             source_prompt_run_tag_ids: vec![Uuid::new_v4()],
             confidence: Some(0.9),
             metadata: json!({}),
+            source_documents: Vec::new(),
             created_at: Utc::now(),
         };
         let existing_memory = build_test_memory(
@@ -970,40 +884,6 @@ mod tests {
     }
 
     #[test]
-    fn prompt_memory_extract_request_uses_supplied_max_tokens() {
-        let config = LlmDigestConfig {
-            provider: LlmProvider::Aiping,
-            api_key: "test-key".to_string(),
-            base_url: "https://aiping.cn/api".to_string(),
-            model: "DeepSeek-V4-Flash".to_string(),
-            max_tokens: 16_384,
-            temperature: 0.1,
-            timeout_seconds: 30,
-            log_mode: PromptRunLogMode::Compact,
-            request_limits: Default::default(),
-        };
-        let run = build_test_run(
-            Uuid::new_v4(),
-            "原始请求",
-            None,
-            Some("用摘要卡片自动提取长期记忆。"),
-            json!({}),
-        );
-
-        let user_prompt = build_pool_user_prompt(&[run], &[], 1, 3);
-        let request = ChatCompletionRequest::with_max_tokens(
-            &config,
-            vec![
-                ChatMessage::system("system prompt"),
-                ChatMessage::user(user_prompt),
-            ],
-            8_192,
-        );
-
-        assert_eq!(request.max_tokens(), 8_192);
-    }
-
-    #[test]
     fn build_pool_user_prompt_does_not_fall_back_to_tag_summary() {
         let run_id = Uuid::new_v4();
         let tag = build_test_tag(
@@ -1022,10 +902,12 @@ mod tests {
             json!({}),
         );
 
-        let prompt = build_pool_user_prompt(&[run], &[tag], 1, 3);
+        let prompt = build_pool_user_prompt(&[run], &[tag], 1).unwrap();
 
         assert!(!prompt.contains("tag metadata 里的一句话摘要"));
-        assert!(!prompt.contains("[missing captured user request]"));
+        let input: serde_json::Value = serde_json::from_str(&prompt).unwrap();
+        assert_eq!(input["source_documents"][0]["request_text"], serde_json::Value::Null);
+        assert_eq!(input["source_documents"][0]["request_missing"], true);
     }
 
     #[test]
@@ -1043,7 +925,7 @@ mod tests {
             }),
         );
 
-        let prompt = build_pool_user_prompt(&[run], &[], 1, 3);
+        let prompt = build_pool_user_prompt(&[run], &[], 1).unwrap();
 
         assert!(prompt.contains("metadata digest 摘要优先"));
         assert!(!prompt.contains("列级 response_summary 不应优先"));
@@ -1051,24 +933,18 @@ mod tests {
 
     #[test]
     fn parses_prompt_memory_pool_response_ignoring_legacy_qualifier_values() {
-        let run_id = Uuid::new_v4();
-        let tag_id = Uuid::new_v4();
-        let content = format!(
-            r#"{{
+        let content = r#"{
               "topic_key": "LLM Backend",
               "topic_title": "LLM 后端配置",
               "title": "切换到 Vertex AI DeepSeek",
               "prompt": "LLM 摘要与记忆提取后端已切到 Vertex AI DeepSeek，本地验证通过。",
               "rationale": "基于卡片 1、3 的观察，多条 run 支持，具有极高的复用价值。",
-              "environment": {{"ignored": true}},
+              "environment": {"ignored": true},
               "verification_status": 123,
               "fact_time": "not-a-date",
               "confidence": 0.88,
-              "selected_card_ids": [1, "3"],
-              "source_prompt_run_ids": ["{run_id}"],
-              "source_prompt_run_tag_ids": ["{tag_id}"]
-            }}"#
-        );
+              "selected_card_ids": [1, "3"]
+            }"#;
 
         let parsed = parse_prompt_memory_pool_response(&content).expect("parse pool response");
 
@@ -1078,8 +954,6 @@ mod tests {
             Some("基于的观察，多条 run 支持。")
         );
         assert_eq!(parsed.selected_card_ids, Some(vec![1, 3]));
-        assert_eq!(parsed.source_prompt_run_ids, Some(vec![run_id]));
-        assert_eq!(parsed.source_prompt_run_tag_ids, Some(vec![tag_id]));
     }
 
     #[test]
@@ -1111,7 +985,7 @@ mod tests {
         let normalized = normalize_scope_key(&raw_scope_key);
 
         assert!(!normalized.is_empty());
-        assert!(normalized.len() <= 128);
+        assert!(normalized.len() <= PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS);
         assert!(normalized
             .chars()
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '/' | '-' | '_' | '.' | ':')));
@@ -1122,11 +996,50 @@ mod tests {
         let scope_key = default_scope_key("Shrimp Memory / 中文项目");
 
         assert_eq!(scope_key, "project/shrimp-memory/memory/auto");
-        assert!(scope_key.len() <= 128);
+        assert!(scope_key.len() <= PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS);
     }
 
     #[test]
-    fn builds_pool_candidate_from_selected_source_ids() {
+    fn field_limits_preserve_long_titles_and_scope_keys_in_both_stages() {
+        for count in [120, 255, 256, 500, 501] {
+            let title = "记".repeat(count);
+            let scope = "a".repeat(200);
+            let first = parse_prompt_memory_pool_response(&json!({
+                "title":title,"prompt":"完整正文", "scope_key":scope,
+            }).to_string()).unwrap();
+            let normalized = first.title.unwrap();
+            assert_eq!(normalized.chars().count(), count.min(500));
+            assert_eq!(first.scope_key.as_deref(), Some(scope.as_str()));
+            if count <= 500 {
+                assert_eq!(normalized, title);
+            } else {
+                assert!(normalized.ends_with("..."));
+            }
+            for decision in ["create", "update_memory"] {
+                let governed = parse_prompt_memory_dedup_response(&json!({
+                    "decision":decision,"title":title,"prompt":"完整正文",
+                }).to_string()).unwrap();
+                assert_eq!(governed.title.as_deref(), Some(normalized.as_str()));
+            }
+        }
+        assert_eq!(normalize_scope_key(&"a".repeat(201)), "a".repeat(200));
+    }
+
+    #[test]
+    fn both_model_inputs_advertise_the_shared_field_limits() {
+        let (runs, tags) = tagged_pool(3);
+        let pool: serde_json::Value = serde_json::from_str(&build_pool_user_prompt(&runs, &tags, 3).unwrap()).unwrap();
+        let PromptMemoryPoolExtraction::Create(candidate) = extract_test_selection(&runs, &tags,
+            json!({"selected_card_ids":[1,2,3],"title":"标题","prompt":"完整正文"})).unwrap() else { panic!("create"); };
+        let governance: serde_json::Value = serde_json::from_str(&build_dedup_user_prompt(&candidate, &[])).unwrap();
+        assert_eq!(pool["field_limits"], governance["field_limits"]);
+        assert_eq!(pool["field_limits"]["title_max_chars"], 500);
+        assert_eq!(pool["field_limits"]["scope_key_max_chars"], 200);
+        assert_eq!(pool["constraints"]["scope_key_max_chars"], 200);
+    }
+
+    #[test]
+    fn builds_pool_candidate_binds_tags_only_for_selected_cards() {
         let selected_run_id = Uuid::new_v4();
         let ignored_run_id = Uuid::new_v4();
         let selected_tag_id = Uuid::new_v4();
@@ -1174,21 +1087,18 @@ mod tests {
                 remark: None,
                 scope_key: Some("project/shrimp-memory/memory/worker".to_string()),
                 confidence: Some(0.9),
-                selected_card_ids: None,
-                source_prompt_run_ids: Some(vec![selected_run_id]),
-                source_prompt_run_tag_ids: Some(vec![selected_tag_id, ignored_tag_id]),
+                selected_card_ids: Some(vec![1]),
+                select_for_match: Some(types::SelectForMatch { center:Some("来源绑定".into()), matched_card_ids:Some(vec![1]), reason:None }),
                 merge_prompt_memory_id: None,
-                merge_reason: None,
                 skip_reason: None,
             },
             "aiping",
             "glm-test",
             1,
-            3,
         )
         .expect("build candidate");
         let PromptMemoryPoolExtraction::Create(candidate) = result else {
-            panic!("expected a candidate from source IDs")
+            panic!("expected a candidate from card IDs")
         };
 
         assert_eq!(candidate.source_prompt_run_ids, vec![selected_run_id]);
@@ -1214,7 +1124,7 @@ mod tests {
             "topic",
             "digest_cards_minimal",
             Some("最小摘要卡片"),
-            Some("LLM 只输出 tag ID，服务端反推 run ID"),
+            Some("LLM 只输出 card ID，服务端绑定 run/tag"),
             json!({}),
         );
 
@@ -1229,18 +1139,15 @@ mod tests {
                 scope_key: Some("project/shrimp-memory/memory/digest-cards".to_string()),
                 confidence: Some(0.88),
                 selected_card_ids: Some(vec![1]),
-                source_prompt_run_ids: None,
-                source_prompt_run_tag_ids: None,
+                select_for_match: Some(types::SelectForMatch { center:Some("来源绑定".into()), matched_card_ids:Some(vec![1]), reason:None }),
                 merge_prompt_memory_id: None,
-                merge_reason: None,
                 skip_reason: None,
             },
             "aiping",
             "glm-test",
             1,
-            3,
         )
-        .expect("build candidate from tag ids");
+        .expect("build candidate from card ids");
         let PromptMemoryPoolExtraction::Create(candidate) = result else {
             panic!("expected a candidate from card IDs")
         };
@@ -1263,40 +1170,21 @@ mod tests {
     fn sub_threshold_selections_return_skip_for_distinct_valid_runs() {
         let (runs, tags) = tagged_pool(16);
         for count in 1..=2 {
-            let ids: Vec<_> = runs[..count].iter().map(|r| r.id).collect();
-            let mut cards: Vec<_> = (1..=count).collect();
-            cards.extend([1, 0, 17]);
-            for response in [
-                json!({"selected_card_ids": cards}),
-                json!({"source_prompt_run_ids": ids}),
-                json!({"source_prompt_run_tag_ids": tags[..count].iter().map(|t| t.id).collect::<Vec<_>>()}),
-            ] {
-                let result = extract_test_selection(&runs, &tags, response).unwrap();
-                let PromptMemoryPoolExtraction::Skip(skip) = result else {
-                    panic!("expected skip")
-                };
-                assert!(skip
-                    .reason
-                    .unwrap()
-                    .contains(&format!("selected {count} runs")));
-            }
+            let result = extract_test_selection(&runs, &tags,
+                json!({"selected_card_ids": (1..=count).collect::<Vec<_>>()})).unwrap();
+            let PromptMemoryPoolExtraction::Skip(skip) = result else {
+                panic!("expected skip")
+            };
+            assert!(skip.reason.unwrap().contains(&format!("matched {count} runs")));
         }
-        assert!(
-            extract_test_selection(&runs, &tags, json!({"selected_card_ids": [0,17]})).is_err()
-        );
-    }
-
-    #[test]
-    fn selections_above_the_eight_card_budget_are_rejected_without_binding_sources() {
-        let (runs, tags) = tagged_pool(16);
-        for count in 9..=16 {
-            let mut cards: Vec<_> = (1..=count).collect();
-            cards.extend([1, 17]);
-            let response = json!({"selected_card_ids": cards, "title":"标题", "prompt":"正文"});
-            assert!(extract_test_selection(&runs, &tags, response)
-                .unwrap_err()
-                .to_string()
-                .contains("exceeds maximum"));
+        for response in [
+            json!({"selected_card_ids": [0,17]}),
+            json!({"selected_card_ids": [1,1]}),
+            json!({"selected_card_ids": [1,17]}),
+            json!({"source_prompt_run_ids": [runs[0].id]}),
+            json!({"source_prompt_run_tag_ids": [tags[0].id]}),
+        ] {
+            assert!(extract_test_selection(&runs, &tags, response).is_err());
         }
     }
 

@@ -25,7 +25,7 @@ pub(super) const PROMPT_RUN_POOL_REFS_SQL: &str = "SELECT r.id, r.created_at FRO
 #[async_trait]
 impl TimelineWriteStore for SqliteStore {
     async fn bootstrap(&self) -> Result<()> {
-        self.write(|db| Ok(db.execute_batch(include_str!("schema.sql"))?))
+        self.write(|db| Ok(db.execute_batch(crate::storage::schema::SQLITE)?))
             .await
     }
 
@@ -145,6 +145,7 @@ impl TimelineWriteStore for SqliteStore {
     }
 
     async fn insert_prompt_memory(&self, memory: &PromptMemory) -> Result<Option<Uuid>> {
+        validate_prompt_memory_field_lengths(&memory.title, &memory.scope_key)?;
         const SQL: &str = "INSERT INTO prompt_memories (
             id, topic_id, revision_no, scope_key, project, title, prompt, rationale, remark, status, invalid_at, superseded_by, metadata, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -549,7 +550,8 @@ impl TimelineWriteStore for SqliteStore {
         if prompt_run_ids.is_empty() {
             return Ok(Vec::new());
         }
-        self.fetch(PromptRunReadQuery::by_ids_oldest(prompt_run_ids))
+        let query = PromptRunReadQuery::by_ids_oldest(prompt_run_ids);
+        self.run(move |db| super::read::runs(db, &query, PromptRunProjection::Extraction))
             .await
     }
 

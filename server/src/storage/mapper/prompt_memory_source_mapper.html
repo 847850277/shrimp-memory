@@ -1,21 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化知识点与 prompt_run 的多对多来源关联表。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS prompt_memory_sources (
-            id VARCHAR(36) PRIMARY KEY COMMENT '关联主键（按 memory_id + run_id 确定性生成）',
-            prompt_memory_id VARCHAR(36) NOT NULL COMMENT '知识点主键',
-            prompt_run_id VARCHAR(36) NOT NULL COMMENT '来源执行记录主键',
-            project VARCHAR(128) NULL COMMENT '所属项目快照',
-            relation_role VARCHAR(32) NOT NULL DEFAULT 'evidence' COMMENT '来源角色：evidence / confirmation / update',
-            created_at DATETIME(6) NOT NULL COMMENT '关联创建时间',
-            UNIQUE KEY uk_prompt_memory_sources_memory_run (prompt_memory_id, prompt_run_id),
-            KEY idx_prompt_memory_sources_run (prompt_run_id),
-            KEY idx_prompt_memory_sources_project_memory (project, prompt_memory_id)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='知识点与 prompt_run 多对多来源关联表'
-    </update>
-
     <!-- 幂等写入来源关联。 -->
     <insert id="upsert">
         INSERT INTO prompt_memory_sources (

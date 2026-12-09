@@ -25,6 +25,25 @@ use crate::config::{LlmDigestConfig, LlmProvider, LlmRequestLimits, PromptRunLog
 const LLM_DEFAULT_RATE_LIMIT_COOLDOWN: Duration = Duration::from_secs(60);
 const LLM_MAX_PROVIDER_ATTEMPTS: u32 = 3;
 
+/// A transport-successful response can still be incomplete. Never pass its
+/// partial content to a domain parser, even if that prefix happens to be JSON.
+#[derive(Debug)]
+pub(crate) struct LlmOutputTruncatedError {
+    operation: &'static str,
+    finish_reason: String,
+    max_tokens: u32,
+    completion_tokens: Option<u64>,
+}
+
+impl fmt::Display for LlmOutputTruncatedError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "LLM {} output truncated: finish_reason={}, max_tokens={}, completion_tokens={:?}; incomplete content discarded",
+            self.operation, self.finish_reason, self.max_tokens, self.completion_tokens)
+    }
+}
+
+impl StdError for LlmOutputTruncatedError {}
+
 pub(super) fn build_llm_http_client(timeout_seconds: u64) -> Result<reqwest::Client> {
     reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(20))
@@ -516,42 +535,78 @@ pub(crate) async fn send_llm_request(
             compact_text(&body, 500)
         )
     })?;
-    completion
-        .choices
-        .first()
-        .and_then(|choice| choice.message.content.as_deref())
-        .map(str::to_string)
-        .inspect(|content| {
+    let choice = completion.choices.first();
+    info!(
+        operation, context, provider,
+        finish_reason = ?choice.and_then(|choice| choice.finish_reason.as_deref()),
+        prompt_tokens = ?completion.usage.as_ref().and_then(|usage| usage.prompt_tokens),
+        completion_tokens = ?completion.usage.as_ref().and_then(|usage| usage.completion_tokens),
+        total_tokens = ?completion.usage.as_ref().and_then(|usage| usage.total_tokens),
+        max_tokens = request.max_tokens,
+        "OpenAI-compatible LLM completion metadata received"
+    );
+    completion_content(completion, operation, request.max_tokens).inspect(|content| {
+        debug!(
+            content_chars = content.chars().count(),
+            operation, context, provider, "OpenAI-compatible LLM message content extracted"
+        );
+        if log_mode.is_full() {
+            let content_log = json_text_for_log(content);
             debug!(
-                content_chars = content.chars().count(),
-                operation, context, provider, "OpenAI-compatible LLM message content extracted"
+                "OpenAI-compatible LLM message content JSON preview\n{}",
+                compact_text(&content_log, 6000)
             );
-            if log_mode.is_full() {
-                let content_log = json_text_for_log(content);
-                debug!(
-                    "OpenAI-compatible LLM message content JSON preview\n{}",
-                    compact_text(&content_log, 6000)
-                );
-                info!(
-                    log_mode = log_mode.as_str(),
-                    content_chars = content.chars().count(),
-                    operation,
-                    context,
-                    provider,
-                    "OpenAI-compatible LLM full message content JSON\n{}",
-                    content_log
-                );
-            } else {
-                info!(
-                    log_mode = log_mode.as_str(),
-                    content_chars = content.chars().count(),
-                    operation,
-                    context,
-                    provider,
-                    "OpenAI-compatible LLM compact message content extracted"
-                );
+            info!(
+                log_mode = log_mode.as_str(),
+                content_chars = content.chars().count(),
+                operation,
+                context,
+                provider,
+                "OpenAI-compatible LLM full message content JSON\n{}",
+                content_log
+            );
+        } else {
+            info!(
+                log_mode = log_mode.as_str(),
+                content_chars = content.chars().count(),
+                operation,
+                context,
+                provider,
+                "OpenAI-compatible LLM compact message content extracted"
+            );
+        }
+    })
+}
+
+fn completion_content(
+    completion: ChatCompletionResponse,
+    operation: &'static str,
+    max_tokens: u32,
+) -> Result<String> {
+    let choice = completion
+        .choices
+        .into_iter()
+        .next()
+        .ok_or_else(|| anyhow!("LLM provider {operation} response content is empty"))?;
+    if let Some(reason) = &choice.finish_reason {
+        if matches!(
+            reason.to_ascii_lowercase().as_str(),
+            "length" | "max_tokens"
+        ) {
+            return Err(LlmOutputTruncatedError {
+                operation,
+                finish_reason: reason.clone(),
+                max_tokens,
+                completion_tokens: completion.usage.and_then(|usage| usage.completion_tokens),
             }
-        })
+            .into());
+        }
+    }
+    // Missing finish_reason is retained for compatible gateways that omit it.
+    choice
+        .message
+        .content
+        .filter(|content| !content.trim().is_empty())
         .ok_or_else(|| anyhow!("LLM provider {operation} response content is empty"))
 }
 
@@ -652,11 +707,20 @@ fn collapse_whitespace(value: &str) -> String {
 #[derive(Deserialize)]
 struct ChatCompletionResponse {
     choices: Vec<ChatChoice>,
+    usage: Option<ChatUsage>,
 }
 
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatResponseMessage,
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ChatUsage {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -668,6 +732,49 @@ struct ChatResponseMessage {
 mod tests {
     use super::*;
     use reqwest::header::AUTHORIZATION;
+
+    #[test]
+    fn finish_reason_distinguishes_truncation_from_missing_or_normal_completion() {
+        for reason in [
+            serde_json::Value::Null,
+            serde_json::json!("stop"),
+            serde_json::json!("length"),
+            serde_json::json!("MAX_TOKENS"),
+        ] {
+            let raw = serde_json::json!({"choices":[{"finish_reason":reason,"message":{"content":"{\"ok\":true}"}}],
+                "usage":{"prompt_tokens":10,"completion_tokens":32768,"total_tokens":32778}});
+            let result = completion_content(serde_json::from_value(raw).unwrap(), "extract", 32768);
+            if reason == "length" || reason == "MAX_TOKENS" {
+                let error = result.unwrap_err();
+                let truncated = error.downcast_ref::<LlmOutputTruncatedError>().unwrap();
+                assert_eq!(truncated.completion_tokens, Some(32768));
+                assert!(!is_non_retryable_llm_error(&error));
+                assert!(!is_rate_limited_llm_error(&error));
+            } else {
+                assert_eq!(result.unwrap(), r#"{"ok":true}"#);
+            }
+        }
+        let legacy: ChatCompletionResponse = serde_json::from_value(
+            serde_json::json!({"choices":[{"message":{"content":"{\"ok\":true}"}}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            completion_content(legacy, "extract", 32768).unwrap(),
+            r#"{"ok":true}"#
+        );
+        let no_content: ChatCompletionResponse = serde_json::from_value(
+            serde_json::json!({"choices":[{"finish_reason":"length","message":{"content":null}}]}),
+        )
+        .unwrap();
+        let error = completion_content(no_content, "extract", 32768).unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<LlmOutputTruncatedError>()
+                .unwrap()
+                .completion_tokens,
+            None
+        );
+    }
 
     #[test]
     fn api_keys_use_provider_specific_headers_without_url_secrets() {

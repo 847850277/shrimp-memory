@@ -10,12 +10,6 @@ pub(crate) struct MemoryTopicMapper;
 
 #[rbatis::html_sql("src/storage/mapper/memory_topic_mapper.html")]
 impl MemoryTopicMapper {
-    pub(crate) async fn bootstrap(
-        rb: &dyn rbatis::executor::Executor,
-    ) -> Result<rbatis::rbdc::db::ExecResult, rbatis::Error> {
-        rbatis::impled!()
-    }
-
     pub(crate) async fn upsert(
         rb: &dyn rbatis::executor::Executor,
         args: &MemoryTopicUpsertModel,

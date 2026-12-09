@@ -1,34 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化 prompt_memory 自动归纳候选池任务表。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
-            id VARCHAR(36) PRIMARY KEY COMMENT 'job 主键，按 pool_fingerprint 确定性生成',
-            project VARCHAR(128) NOT NULL COMMENT '所属项目',
-            pool_fingerprint VARCHAR(64) NOT NULL COMMENT '候选池指纹',
-            pool_run_ids JSON NOT NULL COMMENT '本次候选池包含的 prompt_run_id 列表',
-            pool_start_created_at DATETIME(6) NOT NULL COMMENT '候选池最早 run 时间',
-            pool_end_created_at DATETIME(6) NOT NULL COMMENT '候选池最晚 run 时间',
-            status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '任务状态：pending/running/succeeded/skipped/failed/dead',
-            attempt_count INT UNSIGNED NOT NULL DEFAULT 0 COMMENT 'job 级尝试次数',
-            max_attempts INT UNSIGNED NOT NULL DEFAULT 6 COMMENT 'job 级最大尝试次数',
-            next_retry_at DATETIME(6) NOT NULL COMMENT '下次可认领时间，仅对 pending、failed 和 backend_disabled 有效',
-            locked_at DATETIME(6) NULL COMMENT '当前租约开始时间',
-            locked_by VARCHAR(128) NULL COMMENT '当前处理该任务的 worker 标识',
-            skip_reason TEXT NULL COMMENT 'LLM 判断跳过的原因',
-            last_error TEXT NULL COMMENT '最近一次失败原因',
-            result_prompt_memory_id VARCHAR(36) NULL COMMENT '成功 create/merge 后关联的 prompt_memory_id',
-            result_type VARCHAR(32) NULL COMMENT '处理结果类型：create/new_version/parallel/conflict/merge/skip/backend_disabled',
-            metadata JSON NOT NULL COMMENT '扩展元数据',
-            created_at DATETIME(6) NOT NULL COMMENT '业务创建时间',
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-            KEY idx_prompt_memory_extract_jobs_fingerprint (pool_fingerprint),
-            KEY idx_prompt_memory_extract_jobs_status_retry (status, next_retry_at, created_at),
-            KEY idx_prompt_memory_extract_jobs_project_status (project, status, created_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='prompt_memory 自动归纳候选池任务表'
-    </update>
-
     <!-- 幂等登记候选池 job；已有状态不被新扫描重置。 -->
     <insert id="upsert">
         INSERT INTO prompt_memory_extract_jobs (

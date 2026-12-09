@@ -13,12 +13,6 @@ pub(crate) struct PromptRunDigestJobMapper;
 
 #[rbatis::html_sql("src/storage/mapper/prompt_run_digest_job_mapper.html")]
 impl PromptRunDigestJobMapper {
-    pub(crate) async fn bootstrap(
-        rb: &dyn rbatis::executor::Executor,
-    ) -> Result<rbatis::rbdc::db::ExecResult, rbatis::Error> {
-        rbatis::impled!()
-    }
-
     pub(crate) async fn upsert(
         rb: &dyn rbatis::executor::Executor,
         args: &PromptRunDigestJobInsertModel,

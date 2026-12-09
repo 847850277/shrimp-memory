@@ -35,6 +35,10 @@ pub(crate) struct PromptMemoryInsertModel {
 impl PromptMemoryInsertModel {
     /// 从领域层提示记忆对象构造入库模型。
     pub(crate) fn from_domain(prompt_memory: &PromptMemory) -> Result<Self> {
+        crate::domain::validate_prompt_memory_field_lengths(
+            &prompt_memory.title,
+            &prompt_memory.scope_key,
+        )?;
         Ok(Self {
             id: prompt_memory.id.to_string(),
             topic_id: prompt_memory.topic_id.map(|value| value.to_string()),

@@ -17,6 +17,8 @@ pub enum TimelineReadQuery {
     RecallMemories(RecallMemoryQuery),
     RecallTopicMemories(PromptMemoryReadQuery),
     RecallRuns(PromptRunReadQuery),
+    RecallRunSearch(RecallRunSearchQuery),
+    RecallRunContext(RecallRunContextQuery),
     ProjectStats,
     ProjectTree {
         project: String,
@@ -103,7 +105,7 @@ impl RecallMemoryQuery {
 }
 
 /// Recall projections omit revision snapshots and tool payloads in SQL. Full
-/// detail and worker reads retain their original projections.
+/// detail reads retain their original projections.
 pub(crate) struct RecallTopicMemoryQuery(pub PromptMemoryReadQuery);
 
 impl TypedTimelineQuery for RecallTopicMemoryQuery {
@@ -117,6 +119,44 @@ impl TypedTimelineQuery for RecallTopicMemoryQuery {
 }
 
 pub(crate) struct RecallRunQuery(pub PromptRunReadQuery);
+
+/// Bounded lightweight candidates. An empty keyword list reads recent/source
+/// rows; otherwise rank literal request/summary matches across the scoped history.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecallRunSearchQuery {
+    pub runs: PromptRunReadQuery,
+    pub search_terms: Vec<String>,
+}
+
+impl TypedTimelineQuery for RecallRunSearchQuery {
+    type Output = Vec<PromptRun>;
+    fn into_query(self) -> TimelineReadQuery {
+        TimelineReadQuery::RecallRunSearch(self)
+    }
+    fn decode_result(result: TimelineReadResult) -> Result<Self::Output> {
+        result.into_prompt_runs()
+    }
+}
+
+/// Bounded source/follow-up lookup for MCP background context. Search terms are
+/// literal substrings, not SQL patterns. Dates use the existing UTC+8 SQL format.
+#[derive(Clone, Debug, Serialize)]
+pub struct RecallRunContextQuery {
+    pub runs: PromptRunReadQuery,
+    pub after_created_at: Option<String>,
+    pub search_terms: Vec<String>,
+    pub original_text: bool,
+}
+
+impl TypedTimelineQuery for RecallRunContextQuery {
+    type Output = Vec<PromptRun>;
+    fn into_query(self) -> TimelineReadQuery {
+        TimelineReadQuery::RecallRunContext(self)
+    }
+    fn decode_result(result: TimelineReadResult) -> Result<Self::Output> {
+        result.into_prompt_runs()
+    }
+}
 
 impl TypedTimelineQuery for RecallRunQuery {
     type Output = Vec<PromptRun>;
@@ -237,6 +277,20 @@ impl TypedTimelineQuery for PromptMemorySourceReadQuery {
     fn decode_result(result: TimelineReadResult) -> Result<Self::Output> {
         result.into_prompt_memory_sources()
     }
+}
+
+/// Extraction keeps original text but only reads the metadata summary fields.
+/// Full detail/digest reads and recall retain their own projections.
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PromptRunProjection {
+    Full,
+    Recall,
+    /// Candidate request/summary only; original responses are loaded after ranking.
+    Search,
+    Extraction,
+    /// Request/response originals without large metadata/tool payloads.
+    Original,
 }
 
 #[derive(Clone, Debug, Serialize)]

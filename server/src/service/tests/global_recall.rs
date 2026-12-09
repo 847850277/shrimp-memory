@@ -46,6 +46,53 @@ async fn call(
 }
 
 #[tokio::test]
+async fn natural_language_recall_prioritizes_full_card_content_over_compiler_word_overlap() {
+    let store = fixture();
+    {
+        let mut s = store.state.lock().unwrap();
+        let mut target = sample_prompt_memory(uid(100), "gpui/dependencies", "GPUI 升级修复",
+            "## 背景\n\n依赖版本升级后编译失败；固定 GPUI 版本并引入 gpui_platform。\n启动入口改为 gpui_platform::application()，适配新版菜单 API。");
+        target.updated_at = Utc::now() - ChronoDuration::days(100);
+        let mut noise = sample_prompt_memory(
+            uid(101),
+            "gpui/yaml",
+            "YAML 校验修复",
+            &"GPUI 项目的 Flow 编译器：编译失败时报告 items/until 字段缺失。\n".repeat(40),
+        );
+        noise.updated_at = Utc::now();
+        s.saved_prompt_memories.extend([target, noise]);
+        s.saved_prompt_runs[0].request_text =
+            "# 修复记录\n\nGPUI 升级后编译失败，依赖和启动入口怎么调整？".into();
+    }
+    let result = call(
+        &store,
+        "memory_find_similar_work",
+        json!({
+            "project": PROJECT, "query": "GPUI 升级导致编译失败时，依赖和启动入口是怎么处理的？",
+            "result_limit": 1,
+        }),
+    )
+    .await;
+    assert_eq!(
+        result["similar_prompt_memories"][0]["prompt_memory"]["id"],
+        json!(uid(100)),
+        "{result}"
+    );
+    assert_eq!(
+        result["matched_topics"][0]["memories"][0]["id"],
+        json!(uid(100))
+    );
+    assert_eq!(
+        result["recall_context"]["backgrounds"][0]["memory_id"],
+        json!(uid(100))
+    );
+    assert!(result["similar_runs"][0]["matched_terms"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("启动入口")));
+}
+
+#[tokio::test]
 async fn topic_groups_keep_the_best_memory_first_and_drop_unrelated_tail_cards() {
     let store = fixture();
     {

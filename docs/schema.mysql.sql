@@ -1,5 +1,8 @@
 -- Select an explicit database with the client before applying this schema.
 -- No USE or CREATE DATABASE here; the selected database is managed by the operator.
+-- Canonical MySQL DDL: embedded by the server for startup as well as manual setup.
+-- Keep one table header, column or index definition per line for the schema reader.
+-- CREATE IF NOT EXISTS initializes missing tables; it does not upgrade existing ones.
 
 CREATE TABLE IF NOT EXISTS memory_topics (
     id VARCHAR(36) PRIMARY KEY COMMENT '话题主键（按 project + topic_key 确定性生成）',
@@ -19,9 +22,9 @@ CREATE TABLE IF NOT EXISTS prompt_memories (
     id VARCHAR(36) PRIMARY KEY COMMENT '提示记忆主键',
     topic_id VARCHAR(36) NULL COMMENT '归属话题主键（memory_topics.id）',
     revision_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '原地更新乐观锁序号',
-    scope_key VARCHAR(128) NOT NULL COMMENT '记忆作用域标识',
+    scope_key VARCHAR(200) NOT NULL COMMENT '记忆作用域标识',
     project VARCHAR(128) NULL COMMENT '所属项目',
-    title VARCHAR(255) NOT NULL COMMENT '标题',
+    title VARCHAR(500) NOT NULL COMMENT '标题',
     prompt MEDIUMTEXT NOT NULL COMMENT '提示词内容',
     rationale TEXT NULL COMMENT '记录原因',
     remark TEXT NULL COMMENT '备注',

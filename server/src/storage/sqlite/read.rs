@@ -1,6 +1,6 @@
 use anyhow::Result;
 use async_trait::async_trait;
-use rusqlite::{params_from_iter, types::Value, Connection, Row};
+use rusqlite::{functions::FunctionFlags, params_from_iter, types::Value, Connection, Row};
 
 use super::{console, limit, rows, timestamp, SqliteStore};
 use crate::{
@@ -19,8 +19,10 @@ impl TimelineReadStore for SqliteStore {
                 Q::PromptMemories(q) => R::PromptMemories(memories(db, &q)?),
                 Q::RecallTopicMemories(q) => R::PromptMemories(read_memories(db, &q, true)?),
                 Q::PromptMemorySources(q) => R::PromptMemorySources(sources(db, &q)?),
-                Q::PromptRuns(q) => R::PromptRuns(runs(db, &q, false)?),
-                Q::RecallRuns(q) => R::PromptRuns(runs(db, &q, true)?),
+                Q::PromptRuns(q) => R::PromptRuns(runs(db, &q, PromptRunProjection::Full)?),
+                Q::RecallRuns(q) => R::PromptRuns(runs(db, &q, PromptRunProjection::Recall)?),
+                Q::RecallRunContext(q) => R::PromptRuns(context_runs(db, &q)?),
+                Q::RecallRunSearch(q) => R::PromptRuns(search_runs(db, &q)?),
                 Q::PromptRunTags(q) => R::PromptRunTags(tags(db, &q)?),
                 Q::RecallMemories(q) => R::RecallMemories(recall(db, &q)?),
                 Q::ProjectStats => R::ProjectStats(console::stats(db)?),
@@ -164,9 +166,32 @@ fn sources(db: &Connection, q: &PromptMemorySourceReadQuery) -> Result<Vec<Promp
     )
 }
 
-fn runs(db: &Connection, q: &PromptRunReadQuery, recall: bool) -> Result<Vec<PromptRun>> {
-    let projection = if recall {
-        "SELECT r.id,r.prompt_memory_id,r.source,r.session_id,r.project,r.request_text,
+pub(super) fn runs(
+    db: &Connection,
+    q: &PromptRunReadQuery,
+    projection: PromptRunProjection,
+) -> Result<Vec<PromptRun>> {
+    read_runs(db, q, projection, None)
+}
+
+fn context_runs(db: &Connection, q: &RecallRunContextQuery) -> Result<Vec<PromptRun>> {
+    let projection = if q.original_text {
+        PromptRunProjection::Original
+    } else {
+        PromptRunProjection::Recall
+    };
+    read_runs(db, &q.runs, projection, Some(q))
+}
+
+fn read_runs(
+    db: &Connection,
+    q: &PromptRunReadQuery,
+    projection: PromptRunProjection,
+    context: Option<&RecallRunContextQuery>,
+) -> Result<Vec<PromptRun>> {
+    let projection = match projection {
+        PromptRunProjection::Search => SEARCH_RUN_COLUMNS,
+        PromptRunProjection::Recall => "SELECT r.id,r.prompt_memory_id,r.source,r.session_id,r.project,r.request_text,
          CASE WHEN r.response_summary IS NULL THEN r.response_text ELSE NULL END AS response_text,
          r.response_summary,r.feedback,r.outcome,r.duration_seconds,r.memory_extracted_at,r.created_at,
          json_object('tool_call_count',max(
@@ -174,11 +199,45 @@ fn runs(db: &Connection, q: &PromptRunReadQuery, recall: bool) -> Result<Vec<Pro
                 THEN max(json_extract(r.metadata,'$.tool_call_count'),0) ELSE 0 END,
             CASE WHEN json_type(r.metadata,'$.tool_calls')='array'
                 THEN json_array_length(r.metadata,'$.tool_calls') ELSE 0 END)) AS metadata
-         FROM prompt_runs r"
-    } else {
-        "SELECT r.* FROM prompt_runs r"
+         FROM prompt_runs r",
+        PromptRunProjection::Extraction => "SELECT r.id,r.prompt_memory_id,r.source,r.session_id,r.project,r.request_text,r.response_text,
+         r.response_summary,r.feedback,r.outcome,r.duration_seconds,r.memory_extracted_at,r.created_at,
+         json_object(
+            'one_line_summary',CASE WHEN json_type(r.metadata,'$.one_line_summary')='text'
+                THEN json_extract(r.metadata,'$.one_line_summary') ELSE NULL END,
+            'prompt_run_digest',json_object('one_line_summary',
+                CASE WHEN json_type(r.metadata,'$.prompt_run_digest.one_line_summary')='text'
+                THEN json_extract(r.metadata,'$.prompt_run_digest.one_line_summary') ELSE NULL END)) AS metadata
+         FROM prompt_runs r",
+        PromptRunProjection::Full => "SELECT r.* FROM prompt_runs r",
+        PromptRunProjection::Original => "SELECT r.id,r.prompt_memory_id,r.source,r.session_id,r.project,r.request_text,r.response_text,
+         r.response_summary,r.feedback,r.outcome,r.duration_seconds,r.memory_extracted_at,r.created_at,'{}' AS metadata
+         FROM prompt_runs r",
     };
     let mut s = Select::new(projection);
+    run_scope(&mut s, q)?;
+    if let Some(context) = context {
+        if let Some(at) = &context.after_created_at {
+            let p = s.bind(timestamp(parse_mysql_datetime_from_east8(at)?));
+            s.sql.push_str(&format!(" AND r.created_at > {p}"));
+        }
+        if !context.search_terms.is_empty() {
+            let clauses = context.search_terms.iter().map(|term| {
+                let p = s.bind(term.clone());
+                format!("instr(lower(r.request_text || char(10) || coalesce(r.response_text,'') || char(10) || coalesce(r.response_summary,'')), lower({p})) > 0")
+            }).collect::<Vec<_>>();
+            s.sql.push_str(&format!(" AND ({})", clauses.join(" OR ")));
+        }
+    }
+    let order = if q.order == "oldest" {
+        "r.created_at, r.id"
+    } else {
+        "r.created_at DESC, r.id DESC"
+    };
+    s.page(db, order, q.limit, rows::prompt_run)
+}
+
+fn run_scope(s: &mut Select, q: &PromptRunReadQuery) -> Result<()> {
     s.list("r.id", &q.ids)?;
     s.eq("r.id", &q.id);
     if let Some(id) = q.prompt_memory_id.as_ref().filter(|v| !v.is_empty()) {
@@ -201,12 +260,73 @@ fn runs(db: &Connection, q: &PromptRunReadQuery, recall: bool) -> Result<Vec<Pro
                 .push_str(&format!(" AND (r.created_at,r.id) < ({at},{id})"));
         }
     }
-    let order = if q.order == "oldest" {
-        "r.created_at, r.id"
+    Ok(())
+}
+
+const SEARCH_RUN_COLUMNS: &str = "SELECT r.id,r.prompt_memory_id,r.source,r.session_id,r.project,
+    substr(r.request_text,1,16000) AS request_text,NULL AS response_text,
+    substr(r.response_summary,1,4000) AS response_summary,NULL AS feedback,
+    r.outcome,r.duration_seconds,r.memory_extracted_at,r.created_at,'{}' AS metadata FROM prompt_runs r";
+
+fn search_runs(db: &Connection, search: &RecallRunSearchQuery) -> Result<Vec<PromptRun>> {
+    if search.search_terms.is_empty() {
+        return runs(db, &search.runs, PromptRunProjection::Search);
+    }
+    // This connection is serialized by SqliteStore::run. Capture terms once per
+    // query and normalize each full request/summary once per row, not per term.
+    // ASCII-only folding preserves SQLite lower() semantics for non-ASCII text.
+    let terms: Vec<_> = search
+        .search_terms
+        .iter()
+        .enumerate()
+        .map(|(i, term)| (term.to_ascii_lowercase(), if i == 0 { 32_i64 } else { 1 }))
+        .collect();
+    db.create_scalar_function(
+        "recall_run_score",
+        2,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC,
+        move |ctx| {
+            let mut text = format!(
+                "{}\n{}",
+                ctx.get::<String>(0)?,
+                ctx.get::<Option<String>>(1)?.unwrap_or_default()
+            );
+            text.make_ascii_lowercase();
+            Ok(terms
+                .iter()
+                .filter(|(term, _)| text.contains(term.as_str()))
+                .map(|(_, weight)| weight)
+                .sum::<i64>())
+        },
+    )?;
+    let mut s = Select::new("FROM prompt_runs r");
+    run_scope(&mut s, &search.runs)?;
+    let count = s.bind(limit(search.runs.limit));
+    let scoped = search.runs.project.as_ref().is_some_and(|p| !p.is_empty());
+    let ranking = if scoped {
+        format!(
+            ", best AS (
+            SELECT candidate_id,candidate_created_at,match_score FROM scored WHERE match_score > 0
+            ORDER BY match_score DESC,candidate_created_at DESC,candidate_id DESC LIMIT {count}
+        )"
+        )
     } else {
-        "r.created_at DESC, r.id DESC"
+        format!(", ranked AS (
+            SELECT candidate_id,candidate_created_at,match_score,
+            row_number() OVER (PARTITION BY owner_project ORDER BY match_score DESC,candidate_created_at DESC,candidate_id DESC) AS project_rank
+            FROM scored WHERE match_score > 0
+        ), best AS (
+            SELECT * FROM ranked ORDER BY project_rank,match_score DESC,candidate_created_at DESC,candidate_id DESC LIMIT {count}
+        )")
     };
-    s.page(db, order, q.limit, rows::prompt_run)
+    let project_order = if scoped { "" } else { "best.project_rank," };
+    // Store narrow scores once; filter/order must not evaluate the text matcher again.
+    let sql = format!("WITH scored AS MATERIALIZED (
+        SELECT r.id AS candidate_id,r.project AS owner_project,r.created_at AS candidate_created_at,
+            recall_run_score(r.request_text,r.response_summary) AS match_score
+        {}) {ranking} {SEARCH_RUN_COLUMNS} JOIN best ON best.candidate_id=r.id
+        ORDER BY {project_order}best.match_score DESC,best.candidate_created_at DESC,best.candidate_id DESC", s.sql);
+    rows(db, &sql, params_from_iter(s.args), rows::prompt_run)
 }
 
 fn tags(db: &Connection, q: &PromptRunTagReadQuery) -> Result<Vec<PromptRunTag>> {

@@ -63,6 +63,7 @@ fn change(m: &PromptMemory) -> PromptMemoryCandidate {
         source_prompt_run_tag_ids: vec![],
         confidence: None,
         metadata: json!({}),
+        source_documents: Vec::new(),
         created_at: Utc::now(),
     }
 }

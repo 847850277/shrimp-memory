@@ -14,7 +14,7 @@
 **简体中文** | [English](README_EN.md)
 
 [为什么做 Shrimp Memory](#-为什么做-shrimp-memory) ·
-[核心架构](#-核心架构两层解耦记忆) ·
+[核心架构](#memory-architecture) ·
 [30 秒启动](#-快速开始) ·
 [记忆控制台](#-可视化记忆控制台) ·
 [MCP 与自动采集](#-mcp-协议与自动采集-hook) ·
@@ -30,13 +30,15 @@
 
 **Shrimp Memory** 是一个 **Local-first / Self-hosted** 的 Rust 工程时态记忆服务：
 
-- **日常干活即攒资产**：通过 Stop Hook 无感采集每一次 Codex / Antigravity 工程交互，后台静默提纯成可演进的**话题 → 完整知识卡片**，并保留原始证据关联，不需要你刻意写文档或记笔记。
+- **日常干活即攒资产**：通过 Stop Hook 无感采集每一次 Codex / Antigravity 工程交互，后台静默提纯成可演进的**话题 → 完整知识卡片 → 原始 Run 证据**，不需要你刻意写文档或记笔记。
 - **大模型是租来的算力，记忆树才是你带得走的资产**：所有原始对话、标签与知识演进树 **100% 落在你自己的本地单文件 SQLite 或自建 MySQL 中**。今天用 Codex、明天换 Claude / Gemini / 本地模型，新模型连上你的 `/mcp`，第一秒就继承你过去沉淀下来的全部工程上下文。
 - **完整卡片原地演进**：同一知识点保留 ID，融合旧前提与新变化。revision_no 防止并发覆盖，metadata.history 保留最近 20 次完整旧快照，默认召回只使用当前正文。
 
 ---
 
-## 🌳 核心架构：两层解耦记忆
+<a id="memory-architecture"></a>
+
+## 🌳 核心架构：Topic → Memory → Run
 
 ```mermaid
 flowchart LR
@@ -45,10 +47,13 @@ flowchart LR
     B --> D[完整 PromptMemory]
     C -->|独立归纳：create / merge / update_memory| D
     D -->|独立 Topic Worker| T[高层 Topic 目录]
-    T --> R[话题 → 完整卡片召回与控制台]
+    T --> R[话题 → 完整卡片 → 原始 Run 召回与控制台]
     D --> R
+    R -->|按 run ID 查看完整记录| B
     R --> A
 ```
+
+Topic 与 Memory 是一对多归类关系，Memory 与 Run 通过 `prompt_memory_sources` 多对多关联。未归类的 Memory 和未绑定的 Run 仍可独立召回；Run 详情保留已存储的原文、metadata 和工具调用。
 
 **v1.0.0 的两条独立流水线**：第一条只从 runs + tags 提炼完整 `PromptMemory`，通过 `create` 新建、`merge` 追加证据、`update_memory` 沿用 ID 原地融合更新。`revision_no` 用于乐观锁，`metadata.history` 最多保留 20 份完整旧快照，默认召回使用当前正文。第二条由独立 [Topic Worker 提示词](prompts/prompt_memory_topic_refine.md) 对未归类的完整卡片提炼少量稳定的高层业务域，不修改正文、`updated_at` 或 `revision_no`。
 
@@ -64,7 +69,9 @@ Topic 层由两个独立 Worker 持续维护：Worker 1 使用 [初始归类提�
 | **Memory 完整卡片** | 独立完整正文、rationale/remark/scope_key、revision_no 与 updated_at | 沿用 ID 原地更新，保存有限审计历史 |
 | **Source Runs 证据链** | 支撑知识点的原始请求、响应、一句话摘要、结果与标签（多对多关联） | 每条抽象结论都能一键钻取回真实代码现场与完整对话 |
 
-> **召回排序原则**：参数化 SQL 关键词候选与近期更新窗口结合 BM25、标签和轻量语义相关性；过滤低相关尾部，按最佳命中记忆的分数排列话题。记忆排序仅使用语义相关度与 updated_at，不再使用环境、事实时间或验证状态加权。
+> **召回排序原则**：参数化 SQL 历史关键词候选与近期窗口结合，run 另补命中记忆的来源，去重后统一排序。中文拆分连接词和问句边界并保留代码标识符；优先标题/请求直接涉及的问题、完整正文匹配及同段落多线索覆盖，降低单一通用词和零散提及的影响。话题等信息辅助匹配，完整话题名精确查询保留导航优先。BM25 与本地词向量只融合排名，不请求额外 LLM；接近同分时按活动时间排序，过滤弱相关尾部。候选读取请求和摘要，前几条命中再补原文；覆盖范围与失败警告见 `run_candidate_coverage`。
+
+数据库相关超时共用 `DB_OPERATION_TIMEOUT=120s`：包括后台数据库操作、项目扫描/任务认领、MySQL 连接池等待与健康检查、SQLite 锁等待、召回来源查询及原文补查。原文补查整体预算同为 120 秒，超时会明确报告覆盖不完整。历史 Run 查询保留完整历史范围和请求/摘要匹配，复用评分结果；单项目跳过跨项目窗口排序，跨项目仍按项目交替选取。不新增数据库表或配置项。
 
 ---
 
@@ -121,7 +128,7 @@ docker compose up -d
   ```
   随后各设备的 MCP 客户端统一指向 `http://127.0.0.1:7879/mcp` 即可。
 
-`prompt_memories` 仅保留 15 列：原生知识卡片字段加 `topic_id`、`revision_no`。新代码兼容保留旧三列的数据库，启动不自动删列或删表；已有数据的显式迁移见 [记忆表瘦身迁移](docs/memory-schema-migration.md)。
+`prompt_memories` 仅保留 15 列：原生知识卡片字段加 `topic_id`、`revision_no`。记忆标题支持 500 个字符，`scope_key` 支持 200 个字符；SQLite 与 MySQL 共用写入校验。已有库可以保留停用的旧列或表，启动不会删除它们，也不清理历史快照或重置提炼进度。
 
 ### 方式三：连接已有外部 MySQL（独立 Docker 部署）
 
@@ -136,10 +143,12 @@ sh start.sh
 
 升级已有部署时，先停止旧服务/容器以释放端口，再启动统一命名的 `shrimp-memory` 服务；保留原有环境配置和数据库。
 
-- 已有空库时服务启动自动建立 7 张表并对齐 `utf8mb4_unicode_ci`（无物理外键，全由应用与索引维护）；如需手动初始化库表，直接执行统一脚本 [docs/schema.mysql.sql](docs/schema.mysql.sql)：
+- [docs/schema.mysql.sql](docs/schema.mysql.sql) 是唯一的 MySQL 建表定义，编译进服务并同时用于启动初始化和手动建表。启动统一经过 `MemoryService::bootstrap` → 存储后端：空库创建 7 张表；已有库补齐受支持的旧版字段和缺失索引、仅扩大小容量的标题/作用域字段，并清理旧外键、对齐 `utf8mb4_unicode_ci`。需要变更时在独占连接上获取迁移锁并重新检查；已对齐的库只读检查，不重复执行 DDL。SQLite 使用独立方言的 [schema.sql](server/src/storage/sqlite/schema.sql)。
+- 手动初始化时先选定数据库，再执行同一份脚本（脚本不创建或切换数据库）：
   ```bash
   mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
+- `CREATE TABLE IF NOT EXISTS` 不会升级已有表，已有库的兼容升级由启动流程处理。升级前保留备份；需要结构调整的 MySQL 账号须有相应 DDL 权限。DDL 中断后可重启继续，已扩大的字段不会缩小，记录 ID、正文、修订历史和任务进度保持不变。
 - 服务默认仅绑定 `127.0.0.1:7879`；需对外暴露时在 `server.env` 显式设 `SERVER_BIND_HOST=0.0.0.0`。
 
 ---
@@ -168,7 +177,9 @@ OPENAI_API_KEY=YOUR_API_KEY
 | **本地 Ollama** | `http://127.0.0.1:11434/v1` | `llama3.2` 等本地模型 | `OPENAI_API_KEY=` 可留空；Docker 内用 `host.docker.internal` |
 | **本地 vLLM** | `http://127.0.0.1:8000/v1` | vLLM 服务模型名 | `OPENAI_API_KEY=` 可留空 |
 
-> 可选参数：`OPENAI_MAX_TOKENS=8192`、`OPENAI_TEMPERATURE=0.1`、`OPENAI_TIMEOUT_SECONDS=120`（全部支持 `OPENAI_LLM_*` 别名）。仅记录原始对话不做自动归纳时，设置 `PROMPT_RUN_DIGEST_BACKEND=disabled`。
+> 可选参数：`OPENAI_MAX_TOKENS=32768`、`OPENAI_TEMPERATURE=0.1`、`OPENAI_TIMEOUT_SECONDS=120`（全部支持 `OPENAI_LLM_*` 别名）。仅记录原始对话不做自动归纳时，设置 `PROMPT_RUN_DIGEST_BACKEND=disabled`。
+
+记忆提炼和融合共用所选 provider 的现有 `*_MAX_TOKENS` 配置，默认输出预算为 32768，不另设记忆专用配置。已有 `.env` 的显式值仍优先，升级时请同步调整原来的 8192。每轮最多可选择本批全部有效来源，先核对同一具体中心点再归纳；不要求逐句引文。来源编号、项目边界与正文预算由程序检查，完整流程见 [MEMORY_PROTOCOL](prompts/MEMORY_PROTOCOL.md#自动归纳)。输出截断会记录 `finish_reason` 和可用的 token 用量，在原有重试中处理，未完成结果不会入库。
 
 <details>
 <summary><strong>展开查看：Vertex AI（DeepSeek MaaS / Gemini）与 AI Ping 后端配置</strong></summary>
@@ -183,7 +194,7 @@ VERTEX_API_KEY=YOUR_VERTEX_API_KEY
 VERTEX_PROJECT_ID=YOUR_GCP_PROJECT_ID
 VERTEX_LOCATION=global
 VERTEX_LLM_MODEL=deepseek-ai/deepseek-v4.1-flash-maas
-VERTEX_LLM_MAX_TOKENS=8192
+VERTEX_LLM_MAX_TOKENS=32768
 VERTEX_LLM_TEMPERATURE=0.1
 VERTEX_LLM_TIMEOUT_SECONDS=120
 ```
@@ -197,7 +208,7 @@ PROMPT_RUN_DIGEST_BACKEND=aiping
 AIPING_API_KEY=YOUR_AIPING_API_KEY
 AIPING_LLM_BASE_URL=https://aiping.cn/api
 AIPING_LLM_MODEL=DeepSeek-V4-Flash
-AIPING_LLM_MAX_TOKENS=8192
+AIPING_LLM_MAX_TOKENS=32768
 AIPING_LLM_TEMPERATURE=0.1
 AIPING_LLM_TIMEOUT_SECONDS=360
 ```
@@ -220,7 +231,7 @@ AIPING_LLM_TIMEOUT_SECONDS=360
 | `memory_get_topic_knowledge` | 浏览话题与完整知识卡片，支持按 `topic_id` / `topic_key` 下钻，**`project` 可选** |
 | `memory_summarize_project_activity` | 按主题簇与类型压缩输出近期项目活动摘要 |
 | `memory_get_ingest_health` | 检查近期 run 的摄入完整性、摘要/标签覆盖率与记忆绑定率 |
-| `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | 分页列出并查看原始执行记录与耗时详情 |
+| `memory_list_project_prompt_runs` / `memory_get_prompt_run_detail` | 分页列出流水；按 run ID 查看完整已存储请求/回复、metadata、工具调用与耗时详情 |
 | `memory_tag_prompt_run` / `memory_list_prompt_run_tags` | 人工校准、查询或覆写结构化标签 |
 | `memory_curate_prompt_memory` / `memory_merge_topics` | 校准单条记忆生命周期与合并话题（受 `ADMIN_TOKEN` 保护） |
 
@@ -290,7 +301,7 @@ shrimp-memory/
 ├── bin/                    # 客户端采集 CLI（Codex / Antigravity Stop Hook）
 ├── prompts/                # MCP 协议说明书与摘要 / 提取 / 去重 / Topic 提炼系统提示词
 ├── docs/
-│   └── schema.mysql.sql    # 已选 MySQL 8.x 数据库的 7 表初始化 DDL
+│   └── schema.mysql.sql    # MySQL 7 表唯一建表定义，手动初始化与服务启动共用
 ├── deploy/server/          # 独立外部 MySQL 生产部署配置与 Dockerfile
 ├── compose.yaml            # 根目录一键 Docker Compose (MySQL 8.4 + Server)
 └── LICENSE                 # MIT License

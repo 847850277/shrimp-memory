@@ -56,16 +56,25 @@ pub(super) struct LlmPromptMemoryPoolResponse {
     pub confidence: Option<f32>,
     #[serde(default, deserialize_with = "deserialize_optional_card_ids")]
     pub selected_card_ids: Option<Vec<usize>>,
-    pub source_prompt_run_ids: Option<Vec<Uuid>>,
-    pub source_prompt_run_tag_ids: Option<Vec<Uuid>>,
+    pub select_for_match: Option<SelectForMatch>,
     pub merge_prompt_memory_id: Option<Uuid>,
-    pub merge_reason: Option<String>,
     // 旧响应还可能附带 freeze_clusters。Serde 会忽略该字段，只保留跳过原因。
     pub skip_reason: Option<String>,
 }
 
+/// The model checks the selected records against one center before summarizing.
+#[derive(Debug, Deserialize)]
+pub(super) struct SelectForMatch {
+    pub center: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_card_ids")]
+    pub matched_card_ids: Option<Vec<usize>>,
+    pub reason: Option<String>,
+}
+
 #[derive(Debug, Default, Deserialize)]
 pub(super) struct LlmPromptMemoryDedupResponse {
+    #[serde(default, deserialize_with = "deserialize_optional_card_ids")]
+    pub selected_card_ids: Option<Vec<usize>>,
     pub title: Option<String>,
     pub prompt: Option<String>,
     pub rationale: Option<String>,

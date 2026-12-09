@@ -2,6 +2,8 @@ use anyhow::{anyhow, ensure, Context, Result};
 
 use super::{dotenv::DotenvConfig, prompt_run_logging::PromptRunLogMode};
 
+const DEFAULT_LLM_MAX_TOKENS: u32 = 32_768;
+
 /// prompt_run digest 生成配置。
 ///
 /// digest 用于把一次 prompt_run 归纳为一句话摘要和少量结构化标签。
@@ -72,13 +74,11 @@ pub struct PromptMemoryExtractJobConfig {
     pub pool_size: u64,
     /// LLM 选中主题簇时至少要绑定的 run 数。
     pub min_selected_runs: usize,
-    /// LLM 选中主题簇时最多可绑定的 run 数。
-    pub max_selected_runs: usize,
     /// worker 层最大尝试次数。
     pub max_attempts: u32,
     /// LLM 后端停用时，候选池下次允许认领的间隔。
     pub skip_ttl_seconds: u64,
-    /// prompt_memory 自动归纳的 LLM 输出 token 上限，复用当前 provider 的 max tokens。
+    /// 记忆提炼和融合的输出预算，复用当前 provider 的 max tokens。
     pub max_tokens: u32,
     /// 可选单项目过滤器（用于聚焦处理指定项目）。
     pub project_filter: Option<String>,
@@ -308,10 +308,7 @@ impl PromptRunDigestConfig {
                         .read_optional("AIPING_LLM_MODEL")
                         .unwrap_or_else(|| "DeepSeek-V4-Flash".to_string()),
                 );
-                let max_tokens = normalize_aiping_llm_max_tokens(
-                    &model,
-                    read_optional_u32(source, "AIPING_LLM_MAX_TOKENS", 8_192)?,
-                );
+                let max_tokens = read_llm_max_tokens(source, DEFAULT_LLM_MAX_TOKENS)?;
                 Ok(Self::Aiping(LlmDigestConfig {
                     provider: LlmProvider::Aiping,
                     api_key: source.read_required("AIPING_API_KEY").context(
@@ -339,7 +336,7 @@ impl PromptRunDigestConfig {
                 validate_vertex_resource_segment("VERTEX_LOCATION", &location)?;
                 let model =
                     normalize_vertex_llm_model(read_vertex_required(source, "VERTEX_LLM_MODEL")?)?;
-                let max_tokens = read_optional_u32(source, "VERTEX_LLM_MAX_TOKENS", 8_192)?;
+                let max_tokens = read_optional_u32(source, "VERTEX_LLM_MAX_TOKENS", DEFAULT_LLM_MAX_TOKENS)?;
                 let timeout_seconds = read_optional_u64(source, "VERTEX_LLM_TIMEOUT_SECONDS", 120)?;
                 ensure!(max_tokens > 0, "VERTEX_LLM_MAX_TOKENS must be positive");
                 ensure!(
@@ -443,7 +440,7 @@ fn openai_number<T: std::str::FromStr>(
 }
 
 fn openai_max_tokens(source: &DotenvConfig) -> Result<u32> {
-    let tokens = openai_number(source, "MAX_TOKENS", 8_192)?;
+    let tokens = openai_number(source, "MAX_TOKENS", DEFAULT_LLM_MAX_TOKENS)?;
     ensure!(tokens > 0, "OPENAI_MAX_TOKENS must be positive");
     Ok(tokens)
 }
@@ -635,10 +632,9 @@ impl Default for PromptMemoryExtractJobConfig {
             interval_seconds: 600,
             pool_size: 16,
             min_selected_runs: 3,
-            max_selected_runs: 8,
             max_attempts: 6,
             skip_ttl_seconds: 86_400,
-            max_tokens: 512,
+            max_tokens: DEFAULT_LLM_MAX_TOKENS,
             project_filter: None,
         }
     }
@@ -735,31 +731,14 @@ fn read_llm_max_tokens(source: &DotenvConfig, default: u32) -> Result<u32> {
     if backend == "openai" {
         return openai_max_tokens(source);
     }
-    if backend == "vertex" {
-        let max_tokens = read_optional_u32(source, "VERTEX_LLM_MAX_TOKENS", default)?;
-        ensure!(max_tokens > 0, "VERTEX_LLM_MAX_TOKENS must be positive");
-        return Ok(max_tokens);
-    }
-    if backend == "aiping" {
-        let max_tokens = read_optional_u32(source, "AIPING_LLM_MAX_TOKENS", default)?;
-        let model = source
-            .read_optional("AIPING_LLM_MODEL")
-            .unwrap_or_else(|| "DeepSeek-V4-Flash".to_string());
-        return Ok(normalize_aiping_llm_max_tokens(
-            &normalize_aiping_llm_model(model),
-            max_tokens,
-        ));
-    }
-
-    Ok(default)
-}
-
-fn normalize_aiping_llm_max_tokens(model: &str, max_tokens: u32) -> u32 {
-    match model {
-        // 自动摘要、归纳和治理不需要使用模型的完整输出窗口，限制输出也能控制成本。
-        "DeepSeek-V4-Flash" => max_tokens.min(16_384),
-        _ => max_tokens,
-    }
+    let key = match backend.as_str() {
+        "vertex" => "VERTEX_LLM_MAX_TOKENS",
+        "aiping" => "AIPING_LLM_MAX_TOKENS",
+        _ => return Ok(default),
+    };
+    let max_tokens = read_optional_u32(source, key, DEFAULT_LLM_MAX_TOKENS)?;
+    ensure!(max_tokens > 0, "{key} must be positive");
+    Ok(max_tokens)
 }
 
 #[cfg(test)]
@@ -887,6 +866,23 @@ mod tests {
     }
 
     #[test]
+    fn existing_provider_token_settings_share_defaults_and_accept_larger_overrides() {
+        for (backend, key) in [("vertex", "VERTEX_LLM_MAX_TOKENS"), ("openai", "OPENAI_MAX_TOKENS"), ("aiping", "AIPING_LLM_MAX_TOKENS")] {
+            for value in [None, Some(4096), Some(65536)] {
+                let setting = value.map(|n| format!("{key}={n}\n")).unwrap_or_default();
+                let source = dotenv_from(&format!("PROMPT_RUN_DIGEST_BACKEND={backend}\n{setting}"));
+                let expected = value.unwrap_or(32768);
+                assert_eq!(read_llm_max_tokens(&source, 512).unwrap(), expected);
+                assert_eq!(PromptMemoryExtractJobConfig::from_dotenv(&source).unwrap().max_tokens, expected);
+            }
+            for invalid in ["0", "-1", "not-a-number"] {
+                let source = dotenv_from(&format!("PROMPT_RUN_DIGEST_BACKEND={backend}\n{key}={invalid}\n"));
+                assert!(PromptMemoryExtractJobConfig::from_dotenv(&source).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn prompt_memory_extract_config_reads_skip_ttl() {
         let source = dotenv_from("PROMPT_MEMORY_EXTRACT_JOB_SKIP_TTL_SECONDS=3600\n");
 
@@ -921,7 +917,7 @@ PROMPT_MEMORY_EXTRACT_JOB_PROJECT_FILTER=shrimp-memory
     }
 
     #[test]
-    fn prompt_memory_jobs_cap_aiping_output_tokens() {
+    fn prompt_memory_jobs_honor_aiping_output_tokens() {
         let source = dotenv_from(
             "\
 PROMPT_RUN_DIGEST_BACKEND=aiping
@@ -933,8 +929,8 @@ AIPING_LLM_MAX_TOKENS=131072
         let extract = PromptMemoryExtractJobConfig::from_dotenv(&source).expect("load config");
         let lifecycle = PromptMemoryLifecycleJobConfig::from_dotenv(&source).expect("load config");
 
-        assert_eq!(extract.max_tokens, 16_384);
-        assert_eq!(lifecycle.max_tokens, 16_384);
+        assert_eq!(extract.max_tokens, 131_072);
+        assert_eq!(lifecycle.max_tokens, 131_072);
     }
 
     #[test]
@@ -989,13 +985,13 @@ AIPING_LLM_MAX_TOKENS=32768
                 assert_eq!(config.provider, LlmProvider::Aiping);
                 assert_eq!(config.base_url, "https://aiping.cn/api");
                 assert_eq!(config.model, "DeepSeek-V4-Flash");
-                assert_eq!(config.max_tokens, 16_384);
+                assert_eq!(config.max_tokens, 32_768);
             }
             _ => panic!("AI Ping digest should be enabled"),
         }
 
         let extract = PromptMemoryExtractJobConfig::from_dotenv(&source).expect("load config");
-        assert_eq!(extract.max_tokens, 16_384);
+        assert_eq!(extract.max_tokens, 32_768);
     }
 
     #[test]
@@ -1017,19 +1013,19 @@ AIPING_LLM_MAX_TOKENS=32768
             );
             assert_eq!(
                 (llm.max_tokens, llm.temperature, llm.timeout_seconds),
-                (8192, 0.1, 120)
+                (32_768, 0.1, 120)
             );
             assert_eq!(
                 PromptMemoryExtractJobConfig::from_dotenv(&source)
                     .unwrap()
                     .max_tokens,
-                8192
+                32_768
             );
             assert_eq!(
                 PromptMemoryLifecycleJobConfig::from_dotenv(&source)
                     .unwrap()
                     .max_tokens,
-                8192
+                32_768
             );
         }
         let aliases = "PROMPT_RUN_DIGEST_BACKEND=openai_compatible\nOPENAI_LLM_BASE_URL=http://localhost:8080/proxy\nOPENAI_LLM_API_KEY=test-alias\nOPENAI_LLM_MODEL=alias-model\nOPENAI_LLM_MAX_TOKENS=2345\nOPENAI_LLM_TEMPERATURE=2\nOPENAI_LLM_TIMEOUT_SECONDS=19\nLLM_MAX_RPM=45\nLLM_MAX_CONCURRENCY=3\n";

@@ -3,6 +3,86 @@ use serde_json::json;
 use super::*;
 use crate::{domain::deterministic_memory_topic_id, storage::query::RecallMemoryQuery};
 
+#[tokio::test]
+async fn run_history_search_binds_scope_and_literals_and_only_loads_lightweight_candidates() {
+    use crate::storage::query::RecallRunSearchQuery;
+    let db = RecordingExecutor::new(Ok(0), None);
+    let literal = "case_%'\\路径";
+    let mut q = RecallRunSearchQuery {
+        runs: PromptRunReadQuery {
+            project: Some("demo".into()),
+            session_id: Some("session".into()),
+            ..PromptRunReadQuery::by_prompt_memory("memory-id", 40)
+        },
+        search_terms: vec![literal.into(), "部署".into()],
+    };
+    PromptRunMapper::search_query(&db, &q).await.unwrap();
+    let (sql, args) = db.statements.lock().unwrap().pop().unwrap();
+    assert!(
+        !sql.contains("PARTITION BY") && sql.contains("match_score > 0"),
+        "{sql}"
+    );
+    assert!(sql.contains("LOCATE(?,") && !sql.contains("LOWER(") && !sql.contains(literal));
+    assert!(
+        sql.contains("NO_MERGE(scored)") && sql.contains("NO_DERIVED_CONDITION_PUSHDOWN(scored)")
+    );
+    assert!(sql.contains("AND project = ?") && sql.contains("AND session_id = ?"));
+    assert!(sql.contains("prompt_memory_sources") && args.contains(&Value::from("memory-id")));
+    assert!(args.contains(&Value::from(literal)) && args.contains(&Value::from("部署")));
+    assert!(
+        sql.contains("CONCAT_WS(CHAR(10), request_text, response_summary)")
+            && sql.contains("NULL AS response_text"),
+        "{sql}"
+    );
+    assert!(!sql.contains("JSON_EXTRACT(metadata") && !sql.contains("CAST(metadata"));
+    assert!(
+        sql.contains("LEFT(request_text, 16000)") && sql.contains("LEFT(response_summary, 4000)")
+    );
+    assert!(sql.contains("'{}' AS metadata") && sql.contains("1 AS recall_response_text_is_null"));
+    assert_eq!(args.last().unwrap().as_u64(), Some(40));
+    q.runs.project = None;
+    PromptRunMapper::search_query(&db, &q).await.unwrap();
+    let (sql, _) = db.statements.lock().unwrap().pop().unwrap();
+    let normalized = sql.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        normalized.contains("PARTITION BY owner_project")
+            && normalized.contains("ORDER BY best.project_rank"),
+        "{sql}"
+    );
+    assert!(sql.contains("NO_MERGE(scored)"));
+    q.search_terms.clear();
+    PromptRunMapper::search_query(&db, &q).await.unwrap();
+    let (sql, _) = db.statements.lock().unwrap().pop().unwrap();
+    assert!(!sql.contains("WITH scored") && sql.contains("LEFT(request_text, 16000)"));
+    assert!(sql.contains("ORDER BY created_at DESC, id DESC"));
+}
+
+#[tokio::test]
+async fn recall_context_sql_binds_literal_terms_and_loads_originals_without_tool_metadata() {
+    use crate::storage::query::RecallRunContextQuery;
+    let db = RecordingExecutor::new(Ok(0), None);
+    let literal = "literal_%'\\";
+    let query = RecallRunContextQuery {
+        runs: crate::storage::PromptRunReadQuery {
+            project: Some("project's name".into()),
+            ..crate::storage::PromptRunReadQuery::by_session("same-session", 8)
+        },
+        after_created_at: Some("2026-01-01 08:00:00.000000".into()),
+        search_terms: vec![literal.into()],
+        original_text: true,
+    };
+    PromptRunMapper::context_query(&db, &query).await.unwrap();
+    let (sql, args) = db.statements.lock().unwrap().pop().unwrap();
+    assert!(sql.contains("LOCATE(LOWER(?)"), "{sql}");
+    assert!(sql.contains("created_at > ?"));
+    assert!(sql.contains("project = ?") && sql.contains("session_id = ?"));
+    assert!(sql.contains("'{}' AS metadata"));
+    assert!(!sql.contains("CASE WHEN response_summary IS NULL THEN response_text"));
+    assert!(!sql.contains("CAST(metadata AS CHAR)"));
+    assert!(!sql.contains(literal) && args.contains(&Value::from(literal)));
+    assert_eq!(args.last(), Some(&Value::from(8_u64)));
+}
+
 fn row(id: Uuid, status: &str) -> serde_json::Value {
     json!({"id":id, "project":"demo","scope_key":"demo/a","title":"标题","prompt":"正文","status":status,
            "metadata":"{}", "revision_no":1, "updated_at":"2026-06-15 12:00:00.000000", "created_at":"2026-06-15 12:00:00.000000"})

@@ -1,31 +1,6 @@
 <!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.1//EN"
         "https://raw.githubusercontent.com/rbatis/rbatis/master/rbatis-codegen/mybatis-3-mapper.dtd">
 <mapper>
-    <!-- 初始化提示词执行记录表。 -->
-    <update id="bootstrap">
-        CREATE TABLE IF NOT EXISTS prompt_runs (
-            id VARCHAR(36) PRIMARY KEY COMMENT '执行记录主键',
-            prompt_memory_id VARCHAR(36) NULL COMMENT '兼容主归属提示记忆主键（完整多对多关系见 prompt_memory_sources）',
-            source VARCHAR(64) NOT NULL COMMENT '执行来源，例如 codex、mcp、idea',
-            session_id VARCHAR(128) NULL COMMENT '所属会话 ID',
-            project VARCHAR(128) NULL COMMENT '所属项目',
-            request_text MEDIUMTEXT NOT NULL COMMENT '实际请求内容',
-            response_text MEDIUMTEXT NULL COMMENT '模型回复内容',
-            response_summary TEXT NULL COMMENT '回复摘要；启用 LLM digest 时会写入一句话上下文摘要',
-            feedback TEXT NULL COMMENT '人工或系统反馈',
-            outcome VARCHAR(64) NULL COMMENT '执行结果，例如 success、failed、partial',
-            duration_seconds DECIMAL(12,3) NULL COMMENT '本轮请求开始到最终响应完成的总耗时，单位秒，精确到毫秒，包含工具执行和等待',
-            metadata JSON NOT NULL COMMENT '扩展元数据，可包含 llm_digest_v1 分类卡片',
-            memory_extracted_at DATETIME(6) NULL COMMENT '首次绑定知识点证据的时间',
-            created_at DATETIME(6) NOT NULL COMMENT '创建时间',
-            updated_at DATETIME(6) NOT NULL DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6) COMMENT '更新时间',
-            KEY idx_prompt_runs_prompt_memory_created_at (prompt_memory_id, created_at),
-            KEY idx_prompt_runs_prompt_memory_project_created_at (prompt_memory_id, project, created_at),
-            KEY idx_prompt_runs_project_extracted_created_at (project, memory_extracted_at, created_at),
-            KEY idx_prompt_runs_session_created_at (session_id, created_at)
-        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci COMMENT='提示词执行记录表'
-    </update>
-
     <!-- 写入一条提示词执行记录；重复主键由存储层处理，其他错误正常上报。 -->
     <insert id="insert">
         INSERT INTO prompt_runs (
@@ -75,46 +50,7 @@
         </foreach>
     </update>
 
-    <!-- 按提示记忆、会话和项目读取执行记录。 -->
-    <select id="read">
-        `SELECT
-            id,
-            prompt_memory_id,
-            source,
-            session_id,
-            project,
-            request_text,
-            `
-        <if test="recall">
-            ` CASE WHEN response_summary IS NULL THEN response_text ELSE NULL END AS response_text,
-              (response_summary IS NOT NULL OR response_text IS NULL) AS recall_response_text_is_null,
-              (response_summary IS NULL) AS recall_response_summary_is_null, `
-        </if>
-        <if test="recall == false"> ` response_text, ` </if>
-        `
-            response_summary,
-            feedback,
-            outcome,
-            duration_seconds,
-            `
-        <if test="recall">
-            ` CAST(JSON_OBJECT('tool_call_count', CAST(GREATEST(
-                CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.tool_call_count')) = 'INTEGER'
-                    THEN GREATEST(CAST(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tool_call_count')) AS DECIMAL(20, 0)), 0) ELSE 0 END,
-                CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.tool_calls')) = 'ARRAY'
-                    THEN JSON_LENGTH(metadata, '$.tool_calls') ELSE 0 END
-            ) AS UNSIGNED)) AS CHAR) AS metadata, `
-        </if>
-        <if test="recall == false"> ` CAST(metadata AS CHAR) AS metadata, ` </if>
-        `
-            CASE
-                WHEN memory_extracted_at IS NULL THEN NULL
-                ELSE DATE_FORMAT(memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f')
-            END AS memory_extracted_at,
-            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
-        FROM prompt_runs`
-        <where>
-            ` 1 = 1 `
+    <sql id="run_scope">
             <if test="query.ids.len() > 0">
                 ` AND id IN `
                 <foreach collection="query.ids" item="id" open="(" close=")" separator=",">
@@ -151,6 +87,130 @@
                     created_at < #{query.before_created_at}
                     OR (created_at = #{query.before_created_at} AND id < #{query.before_id})
                 ) `
+            </if>
+    </sql>
+
+    <sql id="search_columns">
+        ` SELECT id, prompt_memory_id, source, session_id, project,
+            LEFT(request_text, 16000) AS request_text,
+            NULL AS response_text, 1 AS recall_response_text_is_null,
+            LEFT(response_summary, 4000) AS response_summary,
+            (response_summary IS NULL) AS recall_response_summary_is_null,
+            NULL AS feedback, outcome, duration_seconds, '{}' AS metadata,
+            DATE_FORMAT(memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f') AS memory_extracted_at,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+          FROM prompt_runs `
+    </sql>
+
+    <select id="search">
+        <!-- The schema uses utf8mb4_unicode_ci: LOCATE is already case-insensitive.
+             Materialize only narrow scores, avoiding repeated evaluation for filtering/sorting.
+             https://dev.mysql.com/doc/refman/8.4/en/derived-table-optimization.html -->
+        ` WITH scored AS (
+            SELECT id AS candidate_id, project AS owner_project, created_at AS candidate_created_at, (`
+        <foreach collection="search_terms" item="term" index="index" separator=" + ">
+            ` CASE WHEN LOCATE(#{term}, CONCAT_WS(CHAR(10), request_text, response_summary)) > 0 THEN `
+            <if test="index == 0">` 32 `</if>
+            <if test="index != 0">` 1 `</if>
+            ` ELSE 0 END `
+        </foreach>
+        ` ) AS match_score FROM prompt_runs WHERE 1 = 1 `
+        <include refid="run_scope"></include>
+        ` ) `
+        <if test="query.project != null && query.project != ''">
+            ` , best AS (
+                SELECT /*+ NO_MERGE(scored) NO_DERIVED_CONDITION_PUSHDOWN(scored) */
+                    candidate_id, candidate_created_at, match_score
+                FROM scored WHERE match_score > 0
+                ORDER BY match_score DESC, candidate_created_at DESC, candidate_id DESC LIMIT #{query.limit}
+            ) `
+        </if>
+        <if test="query.project == null || query.project == ''">
+        ` , ranked AS (
+            SELECT /*+ NO_MERGE(scored) NO_DERIVED_CONDITION_PUSHDOWN(scored) */
+                candidate_id, candidate_created_at, match_score,
+                ROW_NUMBER() OVER (PARTITION BY owner_project ORDER BY match_score DESC, candidate_created_at DESC, candidate_id DESC) AS project_rank
+            FROM scored WHERE match_score > 0
+        ), best AS (
+            SELECT * FROM ranked ORDER BY project_rank, match_score DESC, candidate_created_at DESC, candidate_id DESC LIMIT #{query.limit}
+        ) `
+        </if>
+        <include refid="search_columns"></include>
+        ` JOIN best ON best.candidate_id = prompt_runs.id ORDER BY `
+        <if test="query.project == null || query.project == ''">` best.project_rank, `</if>
+        ` best.match_score DESC, best.candidate_created_at DESC, best.candidate_id DESC `
+    </select>
+
+    <!-- 按提示记忆、会话和项目读取执行记录。 -->
+    <select id="read">
+        <if test="projection == 'search'"><include refid="search_columns"></include></if>
+        <if test="projection != 'search'">
+        `SELECT
+            id,
+            prompt_memory_id,
+            source,
+            session_id,
+            project,
+            request_text,
+            `
+        <if test="projection == 'recall'">
+            ` CASE WHEN response_summary IS NULL THEN response_text ELSE NULL END AS response_text,
+              (response_summary IS NOT NULL OR response_text IS NULL) AS recall_response_text_is_null,
+              (response_summary IS NULL) AS recall_response_summary_is_null, `
+        </if>
+        <if test="projection != 'recall'"> ` response_text, ` </if>
+        `
+            response_summary,
+            feedback,
+            outcome,
+            duration_seconds,
+            `
+        <if test="projection == 'recall'">
+            ` CAST(JSON_OBJECT('tool_call_count', CAST(GREATEST(
+                CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.tool_call_count')) = 'INTEGER'
+                    THEN GREATEST(CAST(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.tool_call_count')) AS DECIMAL(20, 0)), 0) ELSE 0 END,
+                CASE WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.tool_calls')) = 'ARRAY'
+                    THEN JSON_LENGTH(metadata, '$.tool_calls') ELSE 0 END
+            ) AS UNSIGNED)) AS CHAR) AS metadata, `
+        </if>
+        <if test="projection == 'extraction'">
+            ` CAST(JSON_OBJECT(
+                'one_line_summary', CASE
+                    WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.one_line_summary')) = 'STRING'
+                    THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.one_line_summary')) ELSE NULL END,
+                'prompt_run_digest', JSON_OBJECT('one_line_summary', CASE
+                    WHEN JSON_TYPE(JSON_EXTRACT(metadata, '$.prompt_run_digest.one_line_summary')) = 'STRING'
+                    THEN JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.prompt_run_digest.one_line_summary')) ELSE NULL END)
+            ) AS CHAR) AS metadata, `
+        </if>
+        <if test="projection == 'full'"> ` CAST(metadata AS CHAR) AS metadata, ` </if>
+        <if test="projection == 'original'">
+            ` (response_text IS NULL) AS recall_response_text_is_null,
+              (response_summary IS NULL) AS recall_response_summary_is_null,
+              '{}' AS metadata, `
+        </if>
+        `
+            CASE
+                WHEN memory_extracted_at IS NULL THEN NULL
+                ELSE DATE_FORMAT(memory_extracted_at, '%Y-%m-%d %H:%i:%s.%f')
+            END AS memory_extracted_at,
+            DATE_FORMAT(created_at, '%Y-%m-%d %H:%i:%s.%f') AS created_at
+        FROM prompt_runs`
+        </if>
+        <where>
+            ` 1 = 1 `
+            <include refid="run_scope"></include>
+            <if test="context != null">
+                <if test="context.after_created_at != null">
+                    ` AND created_at > #{context.after_created_at} `
+                </if>
+                <if test="context.search_terms.len() > 0">
+                    ` AND (`
+                    <foreach collection="context.search_terms" item="term" separator=" OR ">
+                        ` LOCATE(LOWER(#{term}), LOWER(CONCAT_WS('\n', request_text, response_text, response_summary))) > 0 `
+                    </foreach>
+                    ` ) `
+                </if>
             </if>
         </where>
         <if test="query.order == 'oldest'">

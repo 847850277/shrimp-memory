@@ -12,12 +12,6 @@ pub(crate) struct PromptRunTagMapper;
 
 #[rbatis::html_sql("src/storage/mapper/prompt_run_tag_mapper.html")]
 impl PromptRunTagMapper {
-    pub(crate) async fn bootstrap(
-        rb: &dyn rbatis::executor::Executor,
-    ) -> Result<rbatis::rbdc::db::ExecResult, rbatis::Error> {
-        rbatis::impled!()
-    }
-
     pub(crate) async fn upsert(
         rb: &dyn rbatis::executor::Executor,
         args: &PromptRunTagInsertModel,
