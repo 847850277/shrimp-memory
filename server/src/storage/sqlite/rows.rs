@@ -141,11 +141,21 @@ pub(super) fn prompt_memory_extract_job(r: &Row<'_>) -> rusqlite::Result<PromptM
     let pool = r.as_ref().column_index("pool_run_ids")?;
     let pool_run_ids = serde_json::from_str(&r.get::<_, String>(pool)?)
         .map_err(|e| rusqlite::Error::FromSqlConversionFailure(pool, Type::Text, Box::new(e)))?;
+    let selected = r.as_ref().column_index("selected_run_ids")?;
+    let selected_run_ids = r
+        .get::<_, Option<String>>(selected)?
+        .as_deref()
+        .map(serde_json::from_str)
+        .transpose()
+        .map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(selected, Type::Text, Box::new(e))
+        })?;
     Ok(PromptMemoryExtractJob {
         id: uuid(r, "id")?,
         project: r.get("project")?,
         pool_fingerprint: r.get("pool_fingerprint")?,
         pool_run_ids,
+        selected_run_ids,
         pool_start_created_at: r.get("pool_start_created_at")?,
         pool_end_created_at: r.get("pool_end_created_at")?,
         status: r.get("status")?,

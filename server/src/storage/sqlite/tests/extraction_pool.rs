@@ -3,6 +3,97 @@ use crate::{domain::PromptRunTag, storage::PromptRunPoolRef};
 use std::collections::HashSet;
 
 #[tokio::test]
+async fn bootstrap_leaves_an_existing_extraction_table_unchanged() -> Result<()> {
+    // Only the columns needed by the standalone indexes are present.
+    const EXISTING: &str = "CREATE TABLE prompt_memory_extract_jobs (
+        pool_fingerprint TEXT, project TEXT, status TEXT, next_retry_at TEXT, created_at TEXT)";
+    let store = SqliteStore::open(":memory:").await?;
+    store
+        .run(|db| {
+            db.execute_batch(EXISTING)?;
+            Ok(())
+        })
+        .await?;
+    store.bootstrap().await?;
+    let definition: String = store
+        .run(|db| {
+            Ok(db.query_row(
+                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='prompt_memory_extract_jobs'",
+                [],
+                |row| row.get(0),
+            )?)
+        })
+        .await?;
+    assert_eq!(definition, EXISTING);
+    Ok(())
+}
+
+#[tokio::test]
+async fn extract_selection_is_nullable_and_survives_completion_and_reopen() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let path = root.path().join("selection.db");
+    let path = path.to_str().unwrap();
+    let a = SqliteStore::open(path).await?;
+    a.bootstrap().await?;
+    let b = SqliteStore::open(path).await?;
+    a.upsert_prompt_memory_extract_job(&extract_job("pending"))
+        .await?;
+
+    let memory_id = Uuid::new_v4();
+    for action in ["create", "update_memory", "merge"] {
+        let job = extract_job(action);
+        a.upsert_prompt_memory_extract_job(&job).await?;
+        let claimed = a
+            .claim_prompt_memory_extract_job(action, at(), at(), "worker")
+            .await?
+            .unwrap();
+        assert!(claimed.selected_run_ids.is_none());
+        let selected = vec![job.pool_run_ids[1]];
+        a.mark_prompt_memory_extract_job_succeeded(job.id, action, Some(memory_id), &selected)
+            .await?;
+        // Repeated scans and late completion attempts cannot overwrite the snapshot.
+        b.upsert_prompt_memory_extract_job(&job).await?;
+        b.mark_prompt_memory_extract_job_succeeded(job.id, "create", None, &job.pool_run_ids)
+            .await?;
+        let saved = b
+            .run(move |db| {
+                Ok(db.query_row(
+                    "SELECT * FROM prompt_memory_extract_jobs WHERE id = ?",
+                    [job.id.to_string()],
+                    rows::prompt_memory_extract_job,
+                )?)
+            })
+            .await?;
+        assert_eq!(saved.status, "succeeded");
+        assert_eq!(saved.result_type.as_deref(), Some(action));
+        assert_eq!(saved.result_prompt_memory_id, Some(memory_id));
+        assert_eq!(saved.selected_run_ids, Some(selected));
+    }
+    drop(a);
+    drop(b);
+    let reopened = SqliteStore::open(path).await?;
+    reopened.bootstrap().await?;
+    let saved = reopened
+        .run(|db| {
+            rows(
+                db,
+                "SELECT * FROM prompt_memory_extract_jobs ORDER BY pool_fingerprint",
+                [],
+                rows::prompt_memory_extract_job,
+            )
+        })
+        .await?;
+    assert_eq!(saved.len(), 4);
+    for job in saved {
+        assert_eq!(
+            job.selected_run_ids,
+            (job.pool_fingerprint != "pending").then_some(vec![Uuid::from_u128(2)])
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn pool_refs_match_full_windows_and_load_claimed_bodies_in_chronological_order() -> Result<()>
 {
     let db = SqliteStore::open(":memory:").await?;

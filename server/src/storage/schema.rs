@@ -8,50 +8,9 @@ pub(crate) const SQLITE: &str = include_str!("sqlite/schema.sql");
 pub(crate) struct MysqlTable<'a> {
     pub name: &'a str,
     pub create_sql: String,
-    pub columns: Vec<(&'a str, &'a str)>,
-    pub indexes: Vec<(&'a str, &'a str)>,
-    pub primary_key: &'a str,
-}
-
-impl MysqlTable<'_> {
-    /// Existing tables may still have a legacy default collation. New text
-    /// columns must already use the canonical encoding before table conversion.
-    pub fn column_definition(&self, name: &str) -> Result<String> {
-        let definition = self
-            .columns
-            .iter()
-            .find(|(key, _)| *key == name)
-            .map(|(_, sql)| *sql)
-            .with_context(|| format!("missing {}.{name} in canonical schema", self.name))?;
-        let column = name;
-        let rest = definition
-            .strip_prefix(column)
-            .context("missing column name")?
-            .trim_start();
-        let kind = rest
-            .split_whitespace()
-            .next()
-            .context("missing column type")?;
-        let tail = rest[kind.len()..].trim_start();
-        if kind.starts_with("VARCHAR(") || matches!(kind, "TEXT" | "MEDIUMTEXT" | "LONGTEXT") {
-            Ok(format!(
-                "{column} {kind} CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci {tail}"
-            ))
-        } else {
-            Ok(definition.to_owned())
-        }
-    }
-
-    pub fn varchar_capacity(&self, name: &str) -> Result<usize> {
-        self.columns
-            .iter()
-            .find(|(key, _)| *key == name)
-            .and_then(|(_, sql)| sql.split_whitespace().nth(1))
-            .and_then(|kind| kind.strip_prefix("VARCHAR(")?.strip_suffix(')'))
-            .context("expected a canonical VARCHAR column")?
-            .parse()
-            .context("invalid VARCHAR capacity")
-    }
+    columns: Vec<&'a str>,
+    indexes: Vec<&'a str>,
+    has_primary_key: bool,
 }
 
 pub(crate) fn mysql_tables() -> Result<Vec<MysqlTable<'static>>> {
@@ -83,7 +42,7 @@ fn parse_mysql(sql: &str) -> Result<Vec<MysqlTable<'_>>> {
                 create_sql: line.to_owned(),
                 columns: Vec::new(),
                 indexes: Vec::new(),
-                primary_key: "",
+                has_primary_key: false,
             });
             continue;
         }
@@ -96,7 +55,7 @@ fn parse_mysql(sql: &str) -> Result<Vec<MysqlTable<'_>>> {
             && line.ends_with(';')
         {
             ensure!(
-                !table.columns.is_empty() && !table.primary_key.is_empty(),
+                !table.columns.is_empty() && table.has_primary_key,
                 "table has no columns or primary key"
             );
             tables.push(current.take().unwrap());
@@ -112,17 +71,14 @@ fn parse_mysql(sql: &str) -> Result<Vec<MysqlTable<'_>>> {
                 identifier(name) && columns.starts_with('(') && columns.ends_with(')'),
                 "unsupported index definition"
             );
-            ensure!(
-                !table.indexes.iter().any(|(key, _)| *key == name),
-                "duplicate index"
-            );
-            table.indexes.push((name, definition));
+            ensure!(!table.indexes.contains(&name), "duplicate index");
+            table.indexes.push(name);
         } else {
             let (name, tail) = definition
                 .split_once(' ')
                 .context("invalid column definition")?;
             ensure!(
-                identifier(name) && !table.columns.iter().any(|(key, _)| *key == name),
+                identifier(name) && !table.columns.contains(&name),
                 "invalid or duplicate column"
             );
             let kind = tail.split_whitespace().next().unwrap_or("");
@@ -139,10 +95,10 @@ fn parse_mysql(sql: &str) -> Result<Vec<MysqlTable<'_>>> {
                 .unwrap_or("")
                 .contains("PRIMARY KEY")
             {
-                ensure!(table.primary_key.is_empty(), "multiple inline primary keys");
-                table.primary_key = name;
+                ensure!(!table.has_primary_key, "multiple inline primary keys");
+                table.has_primary_key = true;
             }
-            table.columns.push((name, definition));
+            table.columns.push(name);
         }
     }
     if current.is_some() || tables.is_empty() {
@@ -166,31 +122,34 @@ mod tests {
     fn canonical_schema_preserves_exact_ddl_types_indexes_and_field_limits() {
         let tables = mysql_tables().unwrap();
         assert_eq!(tables.len(), 7);
-        assert_eq!(tables.iter().map(|t| t.columns.len()).sum::<usize>(), 93);
+        assert_eq!(tables.iter().map(|t| t.columns.len()).sum::<usize>(), 94);
         let memory = tables.iter().find(|t| t.name == "prompt_memories").unwrap();
-        assert_eq!(
-            memory.varchar_capacity("title").unwrap(),
-            crate::domain::PROMPT_MEMORY_TITLE_MAX_CHARS
-        );
-        assert_eq!(
-            memory.varchar_capacity("scope_key").unwrap(),
-            crate::domain::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS
-        );
+        for (name, limit) in [
+            ("title", crate::domain::PROMPT_MEMORY_TITLE_MAX_CHARS),
+            (
+                "scope_key",
+                crate::domain::PROMPT_MEMORY_SCOPE_KEY_MAX_CHARS,
+            ),
+        ] {
+            let prefix = format!("{name} VARCHAR({limit}) ");
+            assert!(
+                memory
+                    .create_sql
+                    .lines()
+                    .any(|line| line.starts_with(&prefix)),
+                "expected {prefix}"
+            );
+        }
+        assert!(memory
+            .create_sql
+            .contains("revision_no INT UNSIGNED NOT NULL DEFAULT 1"));
         for table in &tables {
             let normalized = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(normalized(MYSQL).contains(&normalized(&table.create_sql)));
-            for (_, definition) in &table.indexes {
-                assert!(table.create_sql.contains(definition));
+            for name in &table.indexes {
+                assert!(table.create_sql.contains(&format!("KEY {name} (")));
             }
         }
-        assert!(memory
-            .column_definition("topic_id")
-            .unwrap()
-            .contains("CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci"));
-        assert_eq!(
-            memory.column_definition("revision_no").unwrap(),
-            "revision_no INT UNSIGNED NOT NULL DEFAULT 1 COMMENT '原地更新乐观锁序号'"
-        );
     }
 
     #[test]

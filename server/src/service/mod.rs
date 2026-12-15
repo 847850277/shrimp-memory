@@ -1047,7 +1047,7 @@ impl MemoryService {
             (saved, "create")
         };
         self.timeline_store
-            .mark_prompt_memory_extract_job_succeeded(job.id, action, Some(saved.id))
+            .mark_prompt_memory_extract_job_succeeded(job.id, action, Some(saved.id), &consumed)
             .await?;
         info!(worker_id, project, action, prompt_memory_id=%saved.id, topic_id=?saved.topic_id,
             revision_no=saved.revision_no, reason, confidence, source_count=consumed.len(), "two-layer memory extraction persisted");
@@ -1742,6 +1742,7 @@ fn build_prompt_memory_extract_job(
         project: project.to_string(),
         pool_fingerprint,
         pool_run_ids,
+        selected_run_ids: None,
         pool_start_created_at,
         pool_end_created_at,
         status: "pending".to_string(),
@@ -2563,12 +2564,14 @@ mod tests {
             job_id: Uuid,
             result_type: &str,
             result_prompt_memory_id: Option<Uuid>,
+            selected_run_ids: &[Uuid],
         ) -> Result<()> {
             let mut state = self.state.lock().unwrap();
             if let Some(job) = state.extract_jobs.iter_mut().find(|j| j.id == job_id) {
                 job.status = "succeeded".into();
                 job.result_type = Some(result_type.into());
                 job.result_prompt_memory_id = result_prompt_memory_id;
+                job.selected_run_ids = Some(selected_run_ids.to_vec());
             }
             state.last_extract_job_result =
                 Some((result_type.to_string(), result_prompt_memory_id));

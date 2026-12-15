@@ -129,6 +129,13 @@ async fn a_success_near_the_tail_only_revisits_overlapping_windows() {
         1
     );
     assert_eq!(state.extracted_prompt_runs, ids[997..]);
+    let succeeded = state
+        .extract_jobs
+        .iter()
+        .find(|j| j.status == "succeeded")
+        .unwrap();
+    assert_eq!(succeeded.selected_run_ids.as_deref(), Some(&ids[997..]));
+    assert!(succeeded.pool_run_ids.len() > succeeded.selected_run_ids.as_ref().unwrap().len());
     // The remaining tail is regrouped and visited in the same sweep.
     assert!(state
         .extract_jobs
@@ -290,6 +297,7 @@ async fn explicit_and_sub_threshold_skips_preserve_every_run_without_freezing() 
         assert_eq!(state.extract_jobs.len(), 1);
         let job = &state.extract_jobs[0];
         assert_eq!(job.status, "skipped");
+        assert!(job.selected_run_ids.is_none());
         assert_eq!(job.result_type.as_deref(), Some("skip"));
         assert_eq!(job.pool_run_ids, ids);
         assert_eq!(job.attempt_count, 1);
@@ -741,6 +749,14 @@ async fn full_sweep_drains_multiple_projects_and_regroups_unselected_evidence_in
     );
     assert_eq!(state.prompt_memory_sources.len(), 3);
     assert_eq!(state.extracted_prompt_runs, a[..3]);
+    let succeeded = state
+        .extract_jobs
+        .iter()
+        .find(|j| j.status == "succeeded")
+        .unwrap();
+    assert_eq!(succeeded.result_type.as_deref(), Some("merge"));
+    assert_eq!(succeeded.selected_run_ids.as_deref(), Some(&a[..3]));
+    assert_eq!(succeeded.result_prompt_memory_id, Some(memory_id));
     assert!(windows("below-minimum").is_empty());
     assert!(windows("without-active-tags").is_empty());
     for run in &state.saved_prompt_runs {

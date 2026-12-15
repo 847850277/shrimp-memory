@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🦐 Shrimp Memory v1.0.0
+# 🦐 Shrimp Memory v1.0.1
 
 ### **Own Your Memory. Distill Your Daily Work into a Compounding Engineering Asset.**
 
@@ -143,13 +143,23 @@ sh start.sh
 
 When upgrading an existing deployment, stop its previous service/container to release the port before starting the renamed `shrimp-memory` service. Preserve the existing environment configuration and database.
 
-- [docs/schema.mysql.sql](docs/schema.mysql.sql) is the sole MySQL table definition, embedded in the binary and shared by startup and manual setup. Initialization follows `MemoryService::bootstrap` → storage backend: create seven tables in an empty database; on existing databases, add supported legacy columns and missing indexes, widen undersized memory title/scope columns, remove legacy foreign keys, and align `utf8mb4_unicode_ci`. Changes acquire a migration lock on a dedicated connection and recheck the catalog. An aligned database only receives read checks. SQLite retains its dialect-specific [schema.sql](server/src/storage/sqlite/schema.sql).
+- MySQL startup and manual setup use the same [docs/schema.mysql.sql](docs/schema.mysql.sql) embedded in the server. When all seven business tables exist, startup only reads the table names and runs no DDL. If any are missing, the server acquires a lock on a dedicated connection, checks again, and runs `CREATE TABLE IF NOT EXISTS` only for tables still missing. The service account needs `CREATE` only to create tables. Startup requires no `ALTER` privilege.
 - For manual setup, select the database explicitly and run the same script (it does not create or switch databases):
   ```bash
   mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
-- `CREATE TABLE IF NOT EXISTS` does not upgrade existing tables; startup handles supported compatibility upgrades. Keep a backup before upgrading and grant the MySQL account the DDL permissions needed for any structural repair. Interrupted DDL resumes on restart, wider fields are not narrowed, and record IDs, bodies, revision history, and job progress are preserved.
+- SQLite runs [schema.sql](server/src/storage/sqlite/schema.sql) at startup to create missing tables and indexes with `CREATE TABLE IF NOT EXISTS` and `CREATE [UNIQUE] INDEX IF NOT EXISTS`.
+- Neither backend runs `ALTER TABLE` at startup. Before upgrading an existing database, back it up, compare its schema with the relevant definitions, and apply any required changes manually before starting the new version.
+- Both definitions of `prompt_memory_extract_jobs` include the nullable `selected_run_ids` column (`JSON` in MySQL, `TEXT` in SQLite). Add it manually if an existing table lacks it. It records the final run UUIDs selected after matching and governance for a successful job. `pool_run_ids` holds the full candidate set. Unsuccessful jobs and historical jobs whose selections cannot be reconstructed retain `NULL`.
 - Binds `127.0.0.1:7879` by default; set `SERVER_BIND_HOST=0.0.0.0` in `server.env` if external binding is required.
+
+### Docker database health and recovery
+
+Both Compose deployments inherit the image's `HEALTHCHECK`. After startup, the service runs `SELECT 1` every 30 seconds using its application database connection. MySQL pool checkout and the query share a 10-second deadline. Inside the container, `GET /health/db` reads the last result and returns 200 on success or 503 on failure, before the first sample, or when the sample is at least 60 seconds old.
+
+Docker marks the container `unhealthy` after three failed checks, with a 120-second start period. The service independently counts consecutive failed samples and resets the count on success. After six failures it logs the error and exits. Compose restarts the application container via `restart: unless-stopped` and leaves MySQL running. For monitoring only, set the application container's `SHRIMP_DB_WATCHDOG` environment variable to `observe` instead of the image default of `restart`. Native binaries have monitoring disabled by default.
+
+After updating the code, run `docker compose up -d --build shrimp-memory` in the appropriate Compose directory (use `docker compose --env-file server.env up -d --build shrimp-memory` for standalone deployment). Check `docker compose ps` for health and `docker compose logs --timestamps --tail 100 shrimp-memory` for failures and MySQL pool statistics.
 
 ---
 

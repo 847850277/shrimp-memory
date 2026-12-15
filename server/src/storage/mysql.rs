@@ -206,9 +206,9 @@ impl TimelineWriteStore for MysqlStore {
         self.merge(request).await
     }
 
-    /// 复用当前 schema 初始化七张业务表，并执行已支持的非破坏性兼容升级。
+    /// 只创建缺失的业务表，保留已有表的结构。
     async fn bootstrap(&self) -> Result<()> {
-        // A physical session owns any migration lock. Closing it also releases
+        // A dedicated session owns the table creation lock. Closing it also releases
         // the lock on error or cancellation, without returning it to the pool.
         let connection = self
             .options
@@ -559,9 +559,14 @@ impl TimelineWriteStore for MysqlStore {
         job_id: Uuid,
         result_type: &str,
         result_prompt_memory_id: Option<Uuid>,
+        selected_run_ids: &[Uuid],
     ) -> Result<()> {
-        let args =
-            PromptMemoryExtractJobCompleteModel::new(job_id, result_type, result_prompt_memory_id);
+        let args = PromptMemoryExtractJobCompleteModel::new(
+            job_id,
+            result_type,
+            result_prompt_memory_id,
+            selected_run_ids,
+        )?;
         retry_idempotent_write(|| PromptMemoryExtractJobMapper::mark_succeeded(&self.rb, &args))
             .await
             .with_context(|| {
@@ -967,6 +972,31 @@ impl TimelineReadStore for MysqlStore {
     /// 执行统一的时间线查询，并解码为对应领域对象列表。
     async fn query(&self, query: TimelineReadQuery) -> Result<TimelineReadResult> {
         match query {
+            TimelineReadQuery::DatabaseProbe => {
+                // Use the business pool, including its checkout/ping path. A fresh
+                // direct connection could succeed while every pool slot is stuck.
+                let result = tokio::time::timeout(super::DB_PROBE_TIMEOUT, async {
+                    let db = self
+                        .rb
+                        .acquire()
+                        .await
+                        .context("acquiring MySQL connection")?;
+                    let value: i64 = db
+                        .exec_decode("SELECT 1", vec![])
+                        .await
+                        .context("probing MySQL")?;
+                    anyhow::ensure!(value == 1, "unexpected MySQL probe result");
+                    Ok(TimelineReadResult::DatabaseReady)
+                })
+                .await
+                .context("MySQL probe timed out")
+                .and_then(|result| result);
+                if result.is_err() {
+                    let pool = self.rb.get_pool()?.state().await;
+                    warn!(%pool, "MySQL probe failed");
+                }
+                result
+            }
             TimelineReadQuery::RecallMemories(query) => {
                 let rows = PromptMemoryMapper::recall_candidates(&self.rb, &query)
                     .await?
@@ -1146,7 +1176,7 @@ mod tests {
     mod extraction_pool;
     mod governance_sql;
     mod memory_insert;
-    mod schema_charset;
+    mod schema_bootstrap;
 
     #[tokio::test]
     async fn pool_limits_are_applied_before_any_connection_is_opened() {

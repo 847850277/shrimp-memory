@@ -15,8 +15,23 @@ pub async fn run_http(state: Arc<AppState>) -> Result<()> {
     let acceptor = TcpListener::new(state.config.server_addr.clone())
         .bind()
         .await;
-    Server::new(acceptor).serve(router).await;
-    Ok(())
+    let server = Server::new(acceptor);
+    // Only the Docker image opts in. Native processes have no restart policy.
+    let Ok(mode) = std::env::var("SHRIMP_DB_WATCHDOG") else {
+        return Ok(server.try_serve(router).await?);
+    };
+    let restart = match mode.as_str() {
+        "restart" => true,
+        "observe" => false,
+        _ => anyhow::bail!("SHRIMP_DB_WATCHDOG must be restart or observe"),
+    };
+    let (samples, health) = tokio::sync::watch::channel(None);
+    let router =
+        router.push(Router::with_path("health/db").get(super::health::DatabaseHealth(health)));
+    tokio::select! {
+        result = server.try_serve(router) => Ok(result?),
+        result = super::health::monitor(state.timeline_reader.as_ref(), samples, restart) => result,
+    }
 }
 
 pub(crate) fn build_router(state: Arc<AppState>) -> Router {

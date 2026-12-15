@@ -6,10 +6,10 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 pub(super) fn upsert_extract(db: &Connection, j: PromptMemoryExtractJob) -> Result<()> {
     const SQL: &str = "INSERT INTO prompt_memory_extract_jobs (
-        id, project, pool_fingerprint, pool_run_ids, pool_start_created_at, pool_end_created_at,
+        id, project, pool_fingerprint, pool_run_ids, selected_run_ids, pool_start_created_at, pool_end_created_at,
         status, attempt_count, max_attempts, next_retry_at, locked_at, locked_by, skip_reason,
         last_error, result_prompt_memory_id, result_type, metadata, created_at, updated_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, utc_now())
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, utc_now())
         ON CONFLICT(id) DO UPDATE SET max_attempts = excluded.max_attempts, metadata = excluded.metadata,
             updated_at = utc_now()
         WHERE status IN ('pending', 'failed') AND (max_attempts <> excluded.max_attempts OR metadata <> excluded.metadata)";
@@ -20,6 +20,10 @@ pub(super) fn upsert_extract(db: &Connection, j: PromptMemoryExtractJob) -> Resu
             j.project,
             j.pool_fingerprint,
             serde_json::to_string(&j.pool_run_ids)?,
+            j.selected_run_ids
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
             timestamp(j.pool_start_created_at),
             timestamp(j.pool_end_created_at),
             j.status,

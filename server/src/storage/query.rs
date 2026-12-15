@@ -14,6 +14,7 @@ pub(crate) const UNBOUNDED_SQL_LIMIT: u64 = i64::MAX as u64;
 
 #[derive(Clone, Debug)]
 pub enum TimelineReadQuery {
+    DatabaseProbe,
     RecallMemories(RecallMemoryQuery),
     RecallTopicMemories(PromptMemoryReadQuery),
     RecallRuns(PromptRunReadQuery),
@@ -34,6 +35,7 @@ pub enum TimelineReadQuery {
 
 #[derive(Clone, Debug)]
 pub enum TimelineReadResult {
+    DatabaseReady,
     RecallMemories(Vec<PromptMemory>),
     ProjectStats(Vec<ProjectStats>),
     ProjectTree(ProjectTree),

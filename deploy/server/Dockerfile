@@ -24,4 +24,8 @@ RUN apt-get update \
 COPY prompts ./prompts
 COPY --from=builder /app/target/release/shrimp-memory /usr/local/bin/shrimp-memory
 
+ENV SHRIMP_DB_WATCHDOG=restart
+HEALTHCHECK --interval=30s --timeout=5s --start-period=120s --retries=3 \
+    CMD ["curl", "--noproxy", "*", "--fail", "--silent", "--show-error", "--max-time", "3", "http://127.0.0.1:7879/health/db"]
+
 CMD ["shrimp-memory"]

@@ -250,6 +250,7 @@ impl TimelineReadStore for RecordingTimelineStore {
     async fn query(&self, query: TimelineReadQuery) -> Result<TimelineReadResult> {
         let s = self.state.lock().unwrap();
         Ok(match query {
+            TimelineReadQuery::DatabaseProbe => TimelineReadResult::DatabaseReady,
             TimelineReadQuery::RecallMemories(q) => {
                 let active: Vec<_> = s
                     .saved_prompt_memories

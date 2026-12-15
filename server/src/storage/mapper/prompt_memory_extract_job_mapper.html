@@ -4,7 +4,7 @@
     <!-- 幂等登记候选池 job；已有状态不被新扫描重置。 -->
     <insert id="upsert">
         INSERT INTO prompt_memory_extract_jobs (
-            id, project, pool_fingerprint, pool_run_ids, pool_start_created_at, pool_end_created_at,
+            id, project, pool_fingerprint, pool_run_ids, selected_run_ids, pool_start_created_at, pool_end_created_at,
             status, attempt_count, max_attempts, next_retry_at, locked_at, locked_by,
             skip_reason, last_error, result_prompt_memory_id, result_type, metadata, created_at
         ) VALUES (
@@ -12,6 +12,7 @@
             #{args.project},
             #{args.pool_fingerprint},
             #{args.pool_run_ids},
+            #{args.selected_run_ids},
             #{args.pool_start_created_at},
             #{args.pool_end_created_at},
             #{args.status},
@@ -57,6 +58,7 @@
             project,
             pool_fingerprint,
             CAST(pool_run_ids AS CHAR) AS pool_run_ids,
+            CAST(selected_run_ids AS CHAR) AS selected_run_ids,
             DATE_FORMAT(pool_start_created_at, '%Y-%m-%d %H:%i:%s.%f') AS pool_start_created_at,
             DATE_FORMAT(pool_end_created_at, '%Y-%m-%d %H:%i:%s.%f') AS pool_end_created_at,
             status,
@@ -86,6 +88,7 @@
             status = 'succeeded',
             result_type = #{args.result_type},
             result_prompt_memory_id = #{args.result_prompt_memory_id},
+            selected_run_ids = #{args.selected_run_ids},
             locked_at = NULL,
             locked_by = NULL,
             skip_reason = NULL,

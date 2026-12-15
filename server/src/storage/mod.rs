@@ -34,6 +34,8 @@ use mysql::MysqlStore;
 /// Shared deadline for database reads, connection acquisition/checks and lock waits.
 /// LLM budgets and connection retirement are separate policies.
 pub(crate) const DB_OPERATION_TIMEOUT: Duration = Duration::from_secs(120);
+/// Health samples have a separate budget so a stuck pool cannot stall monitoring.
+pub(crate) const DB_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 #[allow(unused_imports)]
 pub use query::PromptRunReadQuery;
 pub(crate) use query::TypedTimelineQuery;
@@ -162,6 +164,7 @@ pub trait TimelineWriteStore: Send + Sync {
         job_id: Uuid,
         result_type: &str,
         result_prompt_memory_id: Option<Uuid>,
+        selected_run_ids: &[Uuid],
     ) -> Result<()>;
     async fn mark_prompt_memory_extract_job_skipped(
         &self,

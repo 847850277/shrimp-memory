@@ -2,7 +2,8 @@
 -- No USE or CREATE DATABASE here; the selected database is managed by the operator.
 -- Canonical MySQL DDL: embedded by the server for startup as well as manual setup.
 -- Keep one table header, column or index definition per line for the schema reader.
--- CREATE IF NOT EXISTS initializes missing tables; it does not upgrade existing ones.
+-- Startup and manual setup create missing tables and leave existing tables unchanged.
+-- Apply any required changes to existing tables separately before starting the server.
 
 CREATE TABLE IF NOT EXISTS memory_topics (
     id VARCHAR(36) PRIMARY KEY COMMENT '话题主键（按 project + topic_key 确定性生成）',
@@ -98,6 +99,7 @@ CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
     project VARCHAR(128) NOT NULL COMMENT '所属项目',
     pool_fingerprint VARCHAR(64) NOT NULL COMMENT '候选池指纹',
     pool_run_ids JSON NOT NULL COMMENT '本次候选池包含的 prompt_run_id 列表',
+    selected_run_ids JSON NULL COMMENT '本次任务经匹配及治理后最终选中的 prompt_run_id 集合；未成功或历史未知为 NULL',
     pool_start_created_at DATETIME(6) NOT NULL COMMENT '候选池最早 run 时间',
     pool_end_created_at DATETIME(6) NOT NULL COMMENT '候选池最晚 run 时间',
     status VARCHAR(32) NOT NULL DEFAULT 'pending' COMMENT '任务状态：pending/running/succeeded/skipped/failed/dead',

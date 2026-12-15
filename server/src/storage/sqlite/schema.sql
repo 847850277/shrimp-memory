@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS prompt_memory_extract_jobs (
     project TEXT COLLATE NOCASE NOT NULL,
     pool_fingerprint TEXT COLLATE NOCASE NOT NULL,
     pool_run_ids TEXT NOT NULL,
+    selected_run_ids TEXT,
     pool_start_created_at TEXT NOT NULL,
     pool_end_created_at TEXT NOT NULL,
     status TEXT COLLATE NOCASE NOT NULL DEFAULT 'pending',

@@ -42,6 +42,7 @@ fn canonical_mysql_and_sqlite_have_seven_tables_and_fifteen_memory_columns() {
     let sqlite = ddl_columns(crate::storage::schema::SQLITE);
     assert_eq!(mysql, sqlite);
     assert_eq!(mysql.len(), 7);
+    assert!(mysql["prompt_memory_extract_jobs"].contains("selected_run_ids"));
     assert!(!mysql.contains_key("prompt_memory_extract_cluster_freezes"));
     let expected = "id,topic_id,revision_no,scope_key,project,title,prompt,rationale,remark,status,invalid_at,superseded_by,metadata,created_at,updated_at"
         .split(',').map(str::to_owned).collect();
@@ -269,9 +270,7 @@ async fn mysql_slim_schema_contract() -> Result<()> {
         let mut actual:BTreeMap<String,BTreeSet<String>>=BTreeMap::new();
         for c in columns { actual.entry(c.table_name).or_default().insert(c.column_name); }
         assert_eq!(actual, expected_schema());
-        exercise(&stores).await?;
-        // Emulate an old installed schema, then verify automatic, non-destructive expansion.
-        raw.exec("ALTER TABLE prompt_memories MODIFY COLUMN title VARCHAR(255) NOT NULL, MODIFY COLUMN scope_key VARCHAR(128) NOT NULL", vec![]).await?;
+        // Repeated startup preserves records and the field limits from the DDL.
         let before = exercise(&stores).await?;
         let original = stores.writer.get_prompt_memory(before).await?.unwrap();
         stores.writer.bootstrap().await?;

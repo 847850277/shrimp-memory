@@ -7,6 +7,114 @@ fn compact(sql: &str) -> String {
 }
 
 #[tokio::test]
+async fn extract_selection_mapper_round_trips_nullable_uuid_arrays_and_completes_atomically() {
+    let db = RecordingExecutor::new(Ok(1), None);
+    let now = Utc::now();
+    let pool = vec![Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+    let mut job = crate::domain::PromptMemoryExtractJob {
+        id: Uuid::new_v4(),
+        project: "local".into(),
+        pool_fingerprint: "pool".into(),
+        pool_run_ids: pool.clone(),
+        selected_run_ids: None,
+        pool_start_created_at: now,
+        pool_end_created_at: now,
+        status: "pending".into(),
+        attempt_count: 0,
+        max_attempts: 6,
+        next_retry_at: now,
+        locked_at: None,
+        locked_by: None,
+        skip_reason: None,
+        last_error: None,
+        result_prompt_memory_id: None,
+        result_type: None,
+        metadata: json!({}),
+        created_at: now,
+    };
+    let claim = PromptMemoryExtractJobClaimModel::new("pool", now, now, "worker");
+    for selected in [None, Some(vec![]), Some(vec![pool[2], pool[0]])] {
+        job.selected_run_ids = selected.clone();
+        let insert = PromptMemoryExtractJobInsertModel::from_domain(&job).unwrap();
+        PromptMemoryExtractJobMapper::upsert(&db, &insert)
+            .await
+            .unwrap();
+        let (sql, args) = db.statements.lock().unwrap().pop().unwrap();
+        let sql = compact(&sql);
+        assert!(sql.contains("pool_run_ids, selected_run_ids, pool_start_created_at"));
+        assert!(!sql
+            .split_once("ON DUPLICATE KEY UPDATE")
+            .unwrap()
+            .1
+            .contains("selected_run_ids"));
+        assert_eq!(
+            args[4],
+            selected
+                .as_ref()
+                .map(|ids| Value::from(serde_json::to_string(ids).unwrap()))
+                .unwrap_or(Value::Null)
+        );
+        db.replies
+            .lock()
+            .unwrap()
+            .push_back(Value::Array(vec![rbs::to_value(&insert).unwrap()]));
+        let loaded = PromptMemoryExtractJobMapper::query_claimed(&db, &claim)
+            .await
+            .unwrap()
+            .pop()
+            .unwrap()
+            .into_domain()
+            .unwrap();
+        assert_eq!(loaded.pool_run_ids, pool);
+        assert_eq!(loaded.selected_run_ids, selected);
+        let (sql, _) = db.statements.lock().unwrap().pop().unwrap();
+        assert!(compact(&sql).contains("CAST(selected_run_ids AS CHAR) AS selected_run_ids"));
+    }
+    // Nullable text from the MySQL driver can also arrive as an empty string.
+    let mut row =
+        serde_json::to_value(PromptMemoryExtractJobInsertModel::from_domain(&job).unwrap())
+            .unwrap();
+    for (value, valid) in [(json!(""), true), (json!("[\"invalid-uuid\"]"), false)] {
+        row["selected_run_ids"] = value;
+        let parsed =
+            serde_json::from_value::<crate::storage::model::PromptMemoryExtractJobRowModel>(
+                row.clone(),
+            )
+            .unwrap()
+            .into_domain();
+        if valid {
+            assert!(parsed.unwrap().selected_run_ids.is_none());
+        } else {
+            assert!(parsed.is_err());
+        }
+    }
+    for action in ["create", "update_memory", "merge"] {
+        let memory_id = Uuid::new_v4();
+        let selected = [pool[2], pool[0]];
+        let args =
+            PromptMemoryExtractJobCompleteModel::new(job.id, action, Some(memory_id), &selected)
+                .unwrap();
+        PromptMemoryExtractJobMapper::mark_succeeded(&db, &args)
+            .await
+            .unwrap();
+        let (sql, args) = db.statements.lock().unwrap().pop().unwrap();
+        let sql = compact(&sql);
+        assert!(sql.contains("status = 'succeeded'"));
+        assert!(sql.contains("result_prompt_memory_id = ?, selected_run_ids = ?"));
+        assert!(sql.ends_with("WHERE id = ? AND status = 'running'"));
+        assert_eq!(
+            args,
+            vec![
+                Value::from(action),
+                Value::from(memory_id.to_string()),
+                Value::from(serde_json::to_string(&selected).unwrap()),
+                Value::from(job.id.to_string())
+            ]
+        );
+    }
+}
+
+#[tokio::test]
 async fn extraction_topic_catalog_keeps_aliases_and_does_not_use_the_display_limit() {
     let db = RecordingExecutor::new(Ok(0), None);
     let id = Uuid::new_v4();

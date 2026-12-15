@@ -14,6 +14,8 @@ pub(crate) struct PromptMemoryExtractJob {
     pub project: String,
     pub pool_fingerprint: String,
     pub pool_run_ids: Vec<Uuid>,
+    /// 本次任务经匹配及治理后最终采用的来源；未成功或历史未知为 None。
+    pub selected_run_ids: Option<Vec<Uuid>>,
     pub pool_start_created_at: DateTime<Utc>,
     pub pool_end_created_at: DateTime<Utc>,
     /// pending/running/succeeded/skipped/failed/dead。

@@ -18,6 +18,7 @@ pub(crate) struct PromptMemoryExtractJobInsertModel {
     project: String,
     pool_fingerprint: String,
     pool_run_ids: String,
+    selected_run_ids: Option<String>,
     pool_start_created_at: String,
     pool_end_created_at: String,
     status: String,
@@ -46,6 +47,11 @@ impl PromptMemoryExtractJobInsertModel {
             project: job.project.clone(),
             pool_fingerprint: job.pool_fingerprint.clone(),
             pool_run_ids: serde_json::to_string(&pool_run_ids)?,
+            selected_run_ids: job
+                .selected_run_ids
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()?,
             pool_start_created_at: format_mysql_datetime(job.pool_start_created_at),
             pool_end_created_at: format_mysql_datetime(job.pool_end_created_at),
             status: job.status.clone(),
@@ -93,6 +99,7 @@ pub(crate) struct PromptMemoryExtractJobCompleteModel {
     pub id: String,
     pub result_type: String,
     pub result_prompt_memory_id: Option<String>,
+    pub selected_run_ids: String,
 }
 
 impl PromptMemoryExtractJobCompleteModel {
@@ -100,12 +107,14 @@ impl PromptMemoryExtractJobCompleteModel {
         id: Uuid,
         result_type: impl Into<String>,
         result_prompt_memory_id: Option<Uuid>,
-    ) -> Self {
-        Self {
+        selected_run_ids: &[Uuid],
+    ) -> Result<Self> {
+        Ok(Self {
             id: id.to_string(),
             result_type: result_type.into(),
             result_prompt_memory_id: result_prompt_memory_id.map(|value| value.to_string()),
-        }
+            selected_run_ids: serde_json::to_string(selected_run_ids)?,
+        })
     }
 }
 
@@ -160,6 +169,7 @@ pub(crate) struct PromptMemoryExtractJobRowModel {
     project: String,
     pool_fingerprint: String,
     pool_run_ids: String,
+    selected_run_ids: Option<String>,
     pool_start_created_at: String,
     pool_end_created_at: String,
     status: String,
@@ -201,6 +211,14 @@ impl PromptMemoryExtractJobRowModel {
             project: self.project,
             pool_fingerprint: self.pool_fingerprint,
             pool_run_ids,
+            selected_run_ids: self
+                .selected_run_ids
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(serde_json::from_str)
+                .transpose()
+                .context("failed to parse prompt memory extract selected_run_ids")?,
             pool_start_created_at: parse_mysql_datetime_from_east8(&self.pool_start_created_at)?,
             pool_end_created_at: parse_mysql_datetime_from_east8(&self.pool_end_created_at)?,
             status: self.status,

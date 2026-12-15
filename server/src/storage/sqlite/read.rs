@@ -15,6 +15,10 @@ impl TimelineReadStore for SqliteStore {
             use TimelineReadQuery as Q;
             use TimelineReadResult as R;
             Ok(match query {
+                Q::DatabaseProbe => {
+                    db.query_row("SELECT 1", [], |_| Ok(()))?;
+                    R::DatabaseReady
+                }
                 Q::MemoryTopics(q) => R::MemoryTopics(topics(db, &q)?),
                 Q::PromptMemories(q) => R::PromptMemories(memories(db, &q)?),
                 Q::RecallTopicMemories(q) => R::PromptMemories(read_memories(db, &q, true)?),

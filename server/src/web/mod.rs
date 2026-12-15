@@ -1,4 +1,5 @@
 mod console;
+mod health;
 pub(crate) use console::admin_authorized;
 mod router;
 mod state;

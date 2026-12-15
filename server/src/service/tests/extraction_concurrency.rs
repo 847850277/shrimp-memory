@@ -234,6 +234,12 @@ async fn full_sweep_really_runs_in_parallel_and_deduplicates_projects_with_seria
             .extract_jobs
             .iter()
             .all(|j| j.status == "succeeded" && j.attempt_count == 1));
+        for job in &state.extract_jobs {
+            assert_eq!(
+                job.selected_run_ids.as_deref(),
+                Some(&job.pool_run_ids[..3])
+            );
+        }
         let workers: HashSet<_> = state
             .extract_jobs
             .iter()

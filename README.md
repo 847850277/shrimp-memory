@@ -1,6 +1,6 @@
 <div align="center">
 
-# 🦐 Shrimp Memory v1.0.0
+# 🦐 Shrimp Memory v1.0.1
 
 ### **Own Your Memory. Distill Your Daily Work into a Compounding Engineering Asset.**
 
@@ -143,13 +143,23 @@ sh start.sh
 
 升级已有部署时，先停止旧服务/容器以释放端口，再启动统一命名的 `shrimp-memory` 服务；保留原有环境配置和数据库。
 
-- [docs/schema.mysql.sql](docs/schema.mysql.sql) 是唯一的 MySQL 建表定义，编译进服务并同时用于启动初始化和手动建表。启动统一经过 `MemoryService::bootstrap` → 存储后端：空库创建 7 张表；已有库补齐受支持的旧版字段和缺失索引、仅扩大小容量的标题/作用域字段，并清理旧外键、对齐 `utf8mb4_unicode_ci`。需要变更时在独占连接上获取迁移锁并重新检查；已对齐的库只读检查，不重复执行 DDL。SQLite 使用独立方言的 [schema.sql](server/src/storage/sqlite/schema.sql)。
+- MySQL 启动和手动建表共用编译进服务的 [docs/schema.mysql.sql](docs/schema.mysql.sql)。启动时先检查 7 张业务表。表已齐全时只读查询表名，不执行 DDL。缺表时，服务在独立连接上加锁并复查，只对仍缺失的表执行 `CREATE TABLE IF NOT EXISTS`。仅在需要建表时，服务账号才需要 `CREATE` 权限，无需 `ALTER` 权限。
 - 手动初始化时先选定数据库，再执行同一份脚本（脚本不创建或切换数据库）：
   ```bash
   mysql --default-character-set=utf8mb4 -u your_mysql_user -p shrimp_memory < docs/schema.mysql.sql
   ```
-- `CREATE TABLE IF NOT EXISTS` 不会升级已有表，已有库的兼容升级由启动流程处理。升级前保留备份；需要结构调整的 MySQL 账号须有相应 DDL 权限。DDL 中断后可重启继续，已扩大的字段不会缩小，记录 ID、正文、修订历史和任务进度保持不变。
+- SQLite 启动时执行 [schema.sql](server/src/storage/sqlite/schema.sql)，用 `CREATE TABLE IF NOT EXISTS` 和 `CREATE [UNIQUE] INDEX IF NOT EXISTS` 创建缺失的表和索引。
+- MySQL 和 SQLite 启动时都不会执行 `ALTER TABLE` 升级已有表。升级旧库前，请先备份，对照相应的建表定义检查差异，并在启动新版本前手动完成必要的结构变更。
+- `prompt_memory_extract_jobs` 的建表定义已包含可空列 `selected_run_ids`（MySQL 为 `JSON`，SQLite 为 `TEXT`）。旧表缺少此列时需手动添加。该列保存任务成功时经匹配和治理后最终采用的 run UUID 集合，`pool_run_ids` 则保存全部候选。未成功任务和无法还原选择结果的历史任务保留 `NULL`。
 - 服务默认仅绑定 `127.0.0.1:7879`；需对外暴露时在 `server.env` 显式设 `SERVER_BIND_HOST=0.0.0.0`。
+
+### Docker 数据库探活与恢复
+
+两种 Compose 部署都继承镜像的 `HEALTHCHECK`。服务启动完成后每 30 秒通过应用使用的数据库连接执行一次 `SELECT 1`。MySQL 从业务连接池取连接到查询完成共限时 10 秒。容器内的 `GET /health/db` 只读最近的结果，成功返回 200，失败、尚无结果或结果超过 60 秒返回 503。
+
+Docker 连续 3 次检查失败会标记 `unhealthy`，启动宽限期为 120 秒。服务独立统计连续失败次数，成功一次就清零。连续 6 次失败时，服务记录错误并退出，由 Compose 的 `restart: unless-stopped` 重新启动应用容器。MySQL 容器不受影响。只需观察时，将应用容器的环境变量 `SHRIMP_DB_WATCHDOG` 从镜像默认的 `restart` 改成 `observe`。直接运行二进制时默认关闭探活。
+
+更新代码后，在所用的 Compose 目录运行 `docker compose up -d --build shrimp-memory`（独立部署使用 `docker compose --env-file server.env up -d --build shrimp-memory`）。用 `docker compose ps` 查看健康状态，通过 `docker compose logs --timestamps --tail 100 shrimp-memory` 检查失败次数和 MySQL 连接池状态。
 
 ---
 

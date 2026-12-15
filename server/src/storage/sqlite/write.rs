@@ -25,8 +25,11 @@ pub(super) const PROMPT_RUN_POOL_REFS_SQL: &str = "SELECT r.id, r.created_at FRO
 #[async_trait]
 impl TimelineWriteStore for SqliteStore {
     async fn bootstrap(&self) -> Result<()> {
-        self.write(|db| Ok(db.execute_batch(crate::storage::schema::SQLITE)?))
-            .await
+        self.write(|db| {
+            db.execute_batch(crate::storage::schema::SQLITE)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn curate_prompt_memory(&self, id: Uuid, patch: &CurateMemory) -> Result<PromptMemory> {
@@ -434,14 +437,21 @@ impl TimelineWriteStore for SqliteStore {
         id: Uuid,
         result_type: &str,
         memory: Option<Uuid>,
+        selected_run_ids: &[Uuid],
     ) -> Result<()> {
         const SQL: &str = "UPDATE prompt_memory_extract_jobs SET status='succeeded', result_type = ?, result_prompt_memory_id = ?,
-            locked_at = NULL, locked_by = NULL, skip_reason = NULL, last_error = NULL, updated_at = utc_now() WHERE id = ? AND status='running'";
+            selected_run_ids = ?, locked_at = NULL, locked_by = NULL, skip_reason = NULL, last_error = NULL, updated_at = utc_now() WHERE id = ? AND status='running'";
         let result_type = result_type.to_owned();
+        let selected_run_ids = serde_json::to_string(selected_run_ids)?;
         self.write(move |db| {
             db.execute(
                 SQL,
-                params![result_type, memory.map(|v| v.to_string()), id.to_string()],
+                params![
+                    result_type,
+                    memory.map(|v| v.to_string()),
+                    selected_run_ids,
+                    id.to_string()
+                ],
             )?;
             Ok(())
         })

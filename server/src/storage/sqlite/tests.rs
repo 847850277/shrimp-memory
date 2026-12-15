@@ -33,6 +33,7 @@ fn extract_job(key: &str) -> PromptMemoryExtractJob {
         project: "local".into(),
         pool_fingerprint: key.into(),
         pool_run_ids: vec![Uuid::from_u128(1), Uuid::from_u128(2)],
+        selected_run_ids: None,
         pool_start_created_at: at(),
         pool_end_created_at: at(),
         status: "pending".into(),
@@ -176,6 +177,7 @@ async fn two_file_connections_serialize_claims_and_terminal_upserts_leave_timest
     let claims: Vec<_> = [one?, two?].into_iter().flatten().collect();
     assert_eq!(claims.len(), 1);
     assert_eq!(claims[0].pool_run_ids, j.pool_run_ids);
+    assert!(claims[0].selected_run_ids.is_none());
     assert_eq!(claims[0].metadata, j.metadata);
     assert_eq!(claims[0].attempt_count, 1);
     let read_state = || {
@@ -202,7 +204,7 @@ async fn two_file_connections_serialize_claims_and_terminal_upserts_leave_timest
     a.upsert_prompt_memory_extract_job(&changed).await?;
     a.mark_prompt_memory_extract_job_skipped(j.id, "skip", "too late", now)
         .await?;
-    a.mark_prompt_memory_extract_job_succeeded(j.id, "create", None)
+    a.mark_prompt_memory_extract_job_succeeded(j.id, "create", None, &[run.id])
         .await?;
     assert_eq!(dead, read_state().await?);
     assert!(a
@@ -219,7 +221,7 @@ async fn two_file_connections_serialize_claims_and_terminal_upserts_leave_timest
             .is_some());
         match status {
             "succeeded" => {
-                a.mark_prompt_memory_extract_job_succeeded(j.id, "create", Some(run.id))
+                a.mark_prompt_memory_extract_job_succeeded(j.id, "create", Some(run.id), &[run.id])
                     .await?
             }
             "failed" => {
@@ -240,6 +242,19 @@ async fn two_file_connections_serialize_claims_and_terminal_upserts_leave_timest
         let before = snapshot().await?;
         a.upsert_prompt_memory_extract_job(&j).await?;
         assert_eq!(before, snapshot().await?);
+        let loaded = a
+            .run(move |db| {
+                Ok(db.query_row(
+                    "SELECT * FROM prompt_memory_extract_jobs WHERE id = ?",
+                    [j.id.to_string()],
+                    rows::prompt_memory_extract_job,
+                )?)
+            })
+            .await?;
+        assert_eq!(
+            loaded.selected_run_ids,
+            (status == "succeeded").then_some(vec![run.id])
+        );
         assert!(a
             .claim_prompt_memory_extract_job(status, now, early, "too soon")
             .await?
